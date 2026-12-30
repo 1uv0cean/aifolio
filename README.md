@@ -38,6 +38,9 @@ Nothing leaves your machine when running `--local`. Even when exporting JSON for
 ## Usage
 
 ```bash
+# Publish an anonymized portfolio to https://hyerok.com/aifolio/@<handle>
+npx aifolio --publish
+
 # Scan local tools and save offline HTML + README SVG badge + JSON
 npx aifolio --local
 
@@ -47,6 +50,8 @@ npx aifolio --local --out ./my-portfolio --period 180d --lang en --with-git
 # Output anonymized JSON only
 npx aifolio --json
 ```
+
+Live sample: https://hyerok.com/aifolio/@demo
 
 ## License
 
