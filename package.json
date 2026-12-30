@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "aifolio": "./dist/cli.js"
+    "aifolio": "dist/cli.js"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -55,6 +55,6 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/1uv0cean/aifolio.git"
+    "url": "git+https://github.com/1uv0cean/aifolio.git"
   }
 }
