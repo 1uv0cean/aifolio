@@ -105,7 +105,7 @@ export const antigravityAdapter: ToolAdapter = {
       });
     }
 
-    const candidatesByReal = new Map<string, { path: string; size: number; mtimeMs: number }>();
+    const candidatesByReal = new Map<string, { path: string; size: number; mtimeMs: number; ctimeMs: number }>();
     let directVisited = 0;
     let directTruncated = false;
 
@@ -120,7 +120,7 @@ export const antigravityAdapter: ToolAdapter = {
         const real = fs.realpathSync(logFile);
         const key = process.platform === "win32" ? real.toLowerCase() : real;
         if (!candidatesByReal.has(key)) {
-          candidatesByReal.set(key, { path: logFile, size: lst.size, mtimeMs: lst.mtimeMs });
+          candidatesByReal.set(key, { path: logFile, size: lst.size, mtimeMs: lst.mtimeMs, ctimeMs: lst.ctimeMs });
         }
       } catch {
         // Missing or unreadable transcript.
@@ -205,7 +205,7 @@ export const antigravityAdapter: ToolAdapter = {
             this.id,
             PARSER_VERSION,
             entry.path,
-            { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+            { size: entry.size, mtimeMs: entry.mtimeMs, ctimeMs: entry.ctimeMs, fp },
             windowKey,
             opts.nowMs
           )
@@ -356,12 +356,17 @@ export const antigravityAdapter: ToolAdapter = {
 
       if (!fileData.readFailed && fp) {
         const after = statRegularFile(entry.path);
-        if (after && after.size === entry.size && after.mtimeMs === entry.mtimeMs) {
+        if (
+          after &&
+          after.size === entry.size &&
+          after.mtimeMs === entry.mtimeMs &&
+          after.ctimeMs === entry.ctimeMs
+        ) {
           opts.cache?.set(
             this.id,
             PARSER_VERSION,
             entry.path,
-            { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+            { size: entry.size, mtimeMs: entry.mtimeMs, ctimeMs: after.ctimeMs, fp },
             fileData,
             windowKey,
             fileData.earliestFutureTsMs,

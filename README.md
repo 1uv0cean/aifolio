@@ -44,7 +44,7 @@ npx aifolio --exclude-tool cursor --publish
 ## Requirements & caching
 
 - **Node.js `>=22.13.0 <23.0.0 || >=23.4.0`** (uses unflagged built-in read-only `node:sqlite`; optional `sql.js` fallback is intentionally **not** bundled to keep cold installs small).
-- Local incremental aggregate cache is stored at `~/.aifolio/scan-cache-v4.json` keyed by opaque hashed file path + window + head/tail content fingerprint + future-event invalidation (`--no-cache` to bypass, `--clear-cache` to delete).
+- Local incremental aggregate cache is stored at `~/.aifolio/scan-cache-v5.json` as a local speed optimization keyed by opaque hashed file path + window + size/mtime/ctime + head/middle/tail 4 KiB sampled content fingerprint + future/reverse-clock invalidation (`--no-cache` to bypass, `--clear-cache` to delete v5 and legacy v1–v4 cache files). Publication (`--publish` and interactive `[u]` upload) always runs a fresh uncached scan before uploading.
 - SQLite reads enforce a 100 MiB guard on both live open and fallback copy, refuse raw copies when a WAL sidecar is present/indeterminate, and keep temp copies inside app-private `~/.aifolio/tmp-sqlite` with explicit ownership metadata (`os.tmpdir()` is never swept).
 
 ## Options

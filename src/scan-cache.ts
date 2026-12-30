@@ -14,6 +14,7 @@ export interface CachedFileEntry<T = unknown> {
   w: string;
   size: number;
   mtimeMs: number;
+  ctimeMs: number;
   fp: string;
   earliestFutureTsMs: number | null;
   latestIncludedTsMs: number | null;
@@ -68,6 +69,7 @@ function isValidEntryShape(v: unknown): v is CachedFileEntry {
   if (typeof e.w !== "string" || e.w.length > 64) return false;
   if (typeof e.size !== "number" || !Number.isFinite(e.size) || e.size < 0) return false;
   if (typeof e.mtimeMs !== "number" || !Number.isFinite(e.mtimeMs) || e.mtimeMs < 0) return false;
+  if (typeof e.ctimeMs !== "number" || !Number.isFinite(e.ctimeMs) || e.ctimeMs < 0) return false;
   if (typeof e.fp !== "string" || e.fp.length > 32) return false;
   if (
     e.earliestFutureTsMs !== null &&
@@ -137,7 +139,7 @@ export class ScanCache {
     adapterId: string,
     parserVersion: number,
     filePath: string,
-    stat: { size: number; mtimeMs: number; fp?: string },
+    stat: { size: number; mtimeMs: number; ctimeMs?: number; fp?: string },
     windowKey = "",
     nowMs = Date.now()
   ): T | null {
@@ -150,6 +152,7 @@ export class ScanCache {
       hit.w !== windowKey ||
       hit.size !== stat.size ||
       hit.mtimeMs !== stat.mtimeMs ||
+      hit.ctimeMs !== (stat.ctimeMs ?? 0) ||
       hit.fp !== (stat.fp ?? "")
     ) {
       return null;
@@ -178,7 +181,7 @@ export class ScanCache {
     adapterId: string,
     parserVersion: number,
     filePath: string,
-    stat: { size: number; mtimeMs: number; fp?: string },
+    stat: { size: number; mtimeMs: number; ctimeMs?: number; fp?: string },
     data: T,
     windowKey = "",
     earliestFutureTsMs: number | null = null,
@@ -194,6 +197,7 @@ export class ScanCache {
       w: windowKey,
       size: stat.size,
       mtimeMs: stat.mtimeMs,
+      ctimeMs: typeof stat.ctimeMs === "number" && Number.isFinite(stat.ctimeMs) ? stat.ctimeMs : 0,
       fp: stat.fp ?? "",
       earliestFutureTsMs:
         typeof earliestFutureTsMs === "number" && Number.isFinite(earliestFutureTsMs)
@@ -216,6 +220,20 @@ export class ScanCache {
 
   flush(): void {
     if (!this.enabled || !this.dirty) return;
+    if (this.entries.size === 0) {
+      try {
+        if (fs.existsSync(this.filePath)) {
+          const lst = fs.lstatSync(this.filePath);
+          if (!lst.isSymbolicLink() && lst.isFile()) {
+            fs.rmSync(this.filePath, { force: true });
+          }
+        }
+        this.dirty = false;
+      } catch {
+        // Ignore cleanup failure.
+      }
+      return;
+    }
     const dir = path.dirname(this.filePath);
     if (!ensurePrivateDir(dir)) return;
 
@@ -255,9 +273,28 @@ export class ScanCache {
   }
 }
 
+const KNOWN_CACHE_FILES = [
+  "scan-cache-v1.json",
+  "scan-cache-v2.json",
+  "scan-cache-v3.json",
+  "scan-cache-v4.json",
+  "scan-cache-v5.json",
+];
+
 export function clearScanCache(homeDir = os.homedir()): boolean {
-  const filePath = getScanCachePath(homeDir);
-  if (!fs.existsSync(filePath)) return false;
-  fs.rmSync(filePath, { force: true });
-  return true;
+  const dir = path.join(homeDir, ".aifolio");
+  let removed = false;
+  for (const name of KNOWN_CACHE_FILES) {
+    const filePath = path.join(dir, name);
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const lst = fs.lstatSync(filePath);
+      if (lst.isSymbolicLink() || !lst.isFile()) continue;
+      fs.rmSync(filePath, { force: true });
+      removed = true;
+    } catch {
+      // Ignore missing or unreadable cache file.
+    }
+  }
+  return removed;
 }

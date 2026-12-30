@@ -12,13 +12,14 @@ import { opencodeAdapter } from "../src/adapters/opencode.js";
 import {
   classifyTimestamp,
   fingerprintFileHeadTail,
+  hasAsciiUnicodeEscape,
   streamJsonlBytes,
   walkFilesSafe,
   walkFilesSafeAsync,
   type AdapterScanOptions,
 } from "../src/adapters/types.js";
 import { windsurfAdapter } from "../src/adapters/windsurf.js";
-import { ScanCache } from "../src/scan-cache.js";
+import { clearScanCache, getScanCachePath, ScanCache } from "../src/scan-cache.js";
 import { openReadOnlySqlite, reclaimStaleTempDirs } from "../src/sqlite.js";
 
 const tempDirs: string[] = [];
@@ -481,12 +482,134 @@ describe("adapter accuracy v2.1", () => {
       ];
       fs.writeFileSync(path.join(cxDir, fileName), lines.map((x) => JSON.stringify(x)).join("\n"));
     };
-    mkCodexExit("r1.jsonl", "exit code: 0\nexit code: 1");
-    mkCodexExit("r2.jsonl", "exit code: 1\nexit code: 0");
+    mkCodexExit("r1.jsonl", "Process exited with code 0\nProcess exited with code 1");
+    mkCodexExit("r2.jsonl", "Process exited with code 1\nProcess exited with code 0");
     const cx = await codexAdapter.scan(baseOpts(hCx));
     expect(cx.harness.mcpRegistrations).toBe(1);
     expect(cx.tokenUsage.inputTokens).toBe(240); // 120 per file, NOT 130!
     expect(cx.agentic.verifyPassedAfterLastEditTasks).toBe(0);
     expect(cx.agentic.verifyUnknownOutcomeTasks).toBe(2);
+  });
+
+  it("R6 regressions: hasAsciiUnicodeEscape, ctimeMs invalidates off-center preserved-mtime rewrite, expired flush/clear v4+v5, Codex session_meta reverse-clock, mixed tokens, irreversible exit conflict", async () => {
+    // 1) hasAsciiUnicodeEscape skips \u001b and \uac00, matches printable ASCII \u0079 and \u0032
+    expect(hasAsciiUnicodeEscape(Buffer.from('{"text":"\\u001b[32mok\\uac00"}'))).toBe(false);
+    expect(hasAsciiUnicodeEscape(Buffer.from('{"t\\u0079pe":"assistant"}'))).toBe(true);
+    expect(hasAsciiUnicodeEscape(Buffer.from('{"tool_use_id":"et\\u0032"}'))).toBe(true);
+
+    // 2) Off-center Edit->Read rewrite in 32,500-byte file with preserved mtime (ctimeMs catches rewrite!)
+    const hOff = mkTemp();
+    const pOff = path.join(hOff, ".claude", "projects", "offcenter");
+    fs.mkdirSync(pOff, { recursive: true });
+    const fOff = path.join(pOff, "s.jsonl");
+    const tsOff = "2026-12-29T10:00:00.000Z";
+    const mkOff = (toolName: "Edit" | "Read") => {
+      const padA = JSON.stringify({ type: "other", pad: "a".repeat(6200) });
+      const ev = JSON.stringify({
+        type: "assistant",
+        timestamp: tsOff,
+        message: { id: "off1", model: "claude-sonnet-4-6", content: [{ type: "tool_use", id: "ot1", name: toolName, input: {} }] },
+      });
+      const padB = JSON.stringify({ type: "other", pad: "b".repeat(26000) });
+      return [padA, ev, padB].join("\n") + "\n";
+    };
+    const contentA = mkOff("Edit");
+    const contentB = mkOff("Read");
+    expect(contentA.length).toBe(contentB.length);
+    fs.writeFileSync(fOff, contentA);
+    const stA = fs.statSync(fOff);
+    const cOff = new ScanCache({ homeDir: hOff, enabled: true });
+    const sFirst = await claudeCodeAdapter.scan(baseOpts(hOff, { cache: cOff }));
+    cOff.flush();
+    expect(sFirst.agentic.editTasks).toBe(1);
+    fs.writeFileSync(fOff, contentB);
+    fs.utimesSync(fOff, stA.atime, stA.mtime);
+    // Note: Windows updates ctimeMs on write even when mtime is restored (same as POSIX).
+    const sAfter = await claudeCodeAdapter.scan(baseOpts(hOff, { cache: new ScanCache({ homeDir: hOff, enabled: true }) }));
+    const sFresh = await claudeCodeAdapter.scan(baseOpts(hOff));
+    expect(sFresh.agentic.editTasks).toBe(0);
+    expect(sAfter.agentic.editTasks).toBe(0);
+
+    // 3) Expired-only cache removes file on flush(), and clearScanCache removes both v4 and v5
+    const hCache = mkTemp();
+    const aifolioDir = path.join(hCache, ".aifolio");
+    fs.mkdirSync(aifolioDir, { recursive: true });
+    const v4Path = path.join(aifolioDir, "scan-cache-v4.json");
+    const v5Path = getScanCachePath(hCache);
+    fs.writeFileSync(v4Path, JSON.stringify({ version: 4, entries: {} }));
+    fs.writeFileSync(
+      v5Path,
+      JSON.stringify({
+        version: 5,
+        entries: {
+          old: { v: 5, w: "w", size: 1, mtimeMs: 1, ctimeMs: 1, fp: "x", earliestFutureTsMs: null, latestIncludedTsMs: null, expiresAt: 1, data: {} },
+        },
+      })
+    );
+    const expiredCache = new ScanCache({ homeDir: hCache, enabled: true });
+    expiredCache.flush();
+    expect(fs.existsSync(v5Path)).toBe(false);
+    fs.writeFileSync(v5Path, JSON.stringify({ version: 5, entries: {} }));
+    expect(clearScanCache(hCache)).toBe(true);
+    expect(fs.existsSync(v4Path)).toBe(false);
+    expect(fs.existsSync(v5Path)).toBe(false);
+
+    // 4) Codex reverse-clock session_meta (edit at 11:00, meta at 13:00 -> scan at 14:00 then noon drops fallback tier!)
+    const hMeta = mkTemp();
+    const mDir = path.join(hMeta, ".codex", "sessions", "2026", "12");
+    fs.mkdirSync(mDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(mDir, "m.jsonl"),
+      [
+        JSON.stringify({ type: "session_meta", timestamp: "2026-12-30T13:00:00.000Z", payload: { id: "sm", model: "gpt-6.3-astra" } }),
+        JSON.stringify({ type: "response_item", timestamp: "2026-12-30T11:00:00.000Z", payload: { type: "function_call", call_id: "mc1", name: "apply_patch", arguments: "{}" } }),
+      ].join("\n")
+    );
+    const twoPm = Date.UTC(2026, 11, 30, 14, 0, 0);
+    const noon = Date.UTC(2026, 11, 30, 12, 0, 0);
+    const mc = new ScanCache({ homeDir: hMeta, enabled: true });
+    const m2pm = await codexAdapter.scan(baseOpts(hMeta, { nowMs: twoPm, cache: mc }));
+    mc.flush();
+    expect(m2pm.modelTiers).toEqual({ frontier: 1, balanced: 0, fast: 0, unknown: 0, unit: "session" });
+    const mNoon = await codexAdapter.scan(baseOpts(hMeta, { nowMs: noon, cache: new ScanCache({ homeDir: hMeta, enabled: true }) }));
+    expect(mNoon.modelTiers).toEqual({ frontier: 0, balanced: 0, fast: 0, unknown: 0, unit: "none" });
+
+    // 5) Codex mixed token transitions: (100 -> last 10 -> 120 = 120), (last 10 -> 120 = 120), (100 -> trailing last 10 = 110)
+    const runTok = async (events: unknown[]) => {
+      const h = mkTemp();
+      const d = path.join(h, ".codex", "sessions", "2026", "12");
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, "t.jsonl"), events.map((x) => JSON.stringify(x)).join("\n"));
+      return (await codexAdapter.scan(baseOpts(h))).tokenUsage.inputTokens;
+    };
+    const tkTs = "2026-12-29T09:00:00.000Z";
+    const tot = (n: number) => ({ type: "event_msg", timestamp: tkTs, payload: { type: "token_count", info: { total_token_usage: { input_tokens: n, cached_input_tokens: 0, output_tokens: 0 } } } });
+    const lst = (n: number) => ({ type: "event_msg", timestamp: tkTs, payload: { type: "token_count", info: { last_token_usage: { input_tokens: n, cached_input_tokens: 0, output_tokens: 0 } } } });
+    expect(await runTok([tot(100), lst(10), tot(120)])).toBe(120);
+    expect(await runTok([lst(10), tot(120)])).toBe(120);
+    expect(await runTok([tot(100), lst(10)])).toBe(110);
+
+    // 6) Codex exit-code positive, negative, both-order conflict, and irreversible 1->0->0 conflict
+    const runExits = async (outputs: string[]) => {
+      const h = mkTemp();
+      const d = path.join(h, ".codex", "sessions", "2026", "12");
+      fs.mkdirSync(d, { recursive: true });
+      const lines = [
+        { type: "response_item", timestamp: tkTs, payload: { type: "function_call", call_id: "e1", name: "apply_patch", arguments: "{}" } },
+        { type: "response_item", timestamp: tkTs, payload: { type: "function_call", call_id: "v1", name: "shell", arguments: JSON.stringify({ command: "npm test" }) } },
+        ...outputs.map((output) => ({ type: "response_item", timestamp: tkTs, payload: { type: "function_call_output", call_id: "v1", output } })),
+      ];
+      fs.writeFileSync(path.join(d, "e.jsonl"), lines.map((x) => JSON.stringify(x)).join("\n"));
+      const sig = await codexAdapter.scan(baseOpts(h));
+      return {
+        passed: sig.agentic.verifyPassedAfterLastEditTasks,
+        unknown: sig.agentic.verifyUnknownOutcomeTasks,
+      };
+    };
+    expect(await runExits(["Process exited with code 0"])).toEqual({ passed: 1, unknown: 0 });
+    expect(await runExits(["Process exited with code 1"])).toEqual({ passed: 0, unknown: 0 });
+    expect(await runExits(["Process exited with code 0\nProcess exited with code 1"])).toEqual({ passed: 0, unknown: 1 });
+    expect(await runExits(["Process exited with code 1\nProcess exited with code 0"])).toEqual({ passed: 0, unknown: 1 });
+    expect(await runExits(["Process exited with code 1", "Process exited with code 0", "Process exited with code 0"])).toEqual({ passed: 0, unknown: 1 });
   });
 });

@@ -1,7 +1,7 @@
 import path from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
 import { categorizeMcpServer, classifyModelTier, classifyShellCommand } from "../privacy.js";
-import { classifyTimestamp, streamJsonlBytes } from "./types.js";
+import { classifyTimestamp, hasAsciiUnicodeEscape, streamJsonlBytes } from "./types.js";
 
 export interface ClaudeCachedFile {
   isSubagent: boolean;
@@ -44,7 +44,6 @@ const Q_TYPE = Buffer.from('"type"');
 const Q_ASSISTANT = Buffer.from('"assistant"');
 const B_TOOL_RESULT = Buffer.from("tool_result");
 const B_PERMISSION_MODE = Buffer.from("permissionMode");
-const B_ESCAPED_U = Buffer.from("\\u");
 
 function isJsonWs(b: number): boolean {
   return b === 0x20 || b === 0x09 || b === 0x0d || b === 0x0a;
@@ -276,8 +275,8 @@ export async function parseClaudeFile(
     },
     {
       byteFilter: (lineBuf) => {
-        // Any Unicode escape sequence falls through to JSON.parse so escaped keys/values/IDs are never skipped!
-        if (lineBuf.indexOf(B_ESCAPED_U) !== -1) return true;
+        // Printable-ASCII Unicode escapes fall through to JSON.parse while ignoring ANSI (\u001b) and non-ASCII text.
+        if (hasAsciiUnicodeEscape(lineBuf)) return true;
         if (hasJsonStringField(lineBuf, Q_TYPE, Q_ASSISTANT)) return true;
         if (lineBuf.indexOf(B_PERMISSION_MODE) !== -1) return true;
         if (verifyIdBufs.size > 0 && lineBuf.indexOf(B_TOOL_RESULT) !== -1) {

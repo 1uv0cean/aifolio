@@ -7,6 +7,7 @@ import {
   classifyTimestamp,
   createEmptySignal,
   fingerprintFileHeadTail,
+  hasAsciiUnicodeEscape,
   isNonEmptyRegularFile,
   makeWindowKey,
   runWithConcurrency,
@@ -20,16 +21,16 @@ import {
 
 const PARSER_VERSION = 5;
 
-const BYTE_MATCHERS = [
-  Buffer.from("session_meta"),
-  Buffer.from("turn_context"),
-  Buffer.from("token_count"),
-  Buffer.from("collaboration_mode"),
-  Buffer.from("function_call"),
-  Buffer.from("custom_tool_call"),
-  Buffer.from("local_shell_call"),
-  Buffer.from("task_started"),
-];
+const B_SESSION_META = Buffer.from("session_meta");
+const B_TURN_CONTEXT = Buffer.from("turn_context");
+const B_TOKEN_COUNT = Buffer.from("token_count");
+const B_COLLAB_MODE = Buffer.from("collaboration_mode");
+const B_FUNCTION_CALL = Buffer.from("function_call");
+const B_CUSTOM_TOOL_CALL = Buffer.from("custom_tool_call");
+const B_LOCAL_SHELL_CALL = Buffer.from("local_shell_call");
+const B_FUNC_CALL_OUTPUT = Buffer.from("function_call_output");
+const B_CUSTOM_CALL_OUTPUT = Buffer.from("custom_tool_call_output");
+const B_TASK_STARTED = Buffer.from("task_started");
 
 const EXACT_EDIT_TOOLS = new Set([
   "apply_patch",
@@ -179,7 +180,7 @@ export const codexAdapter: ToolAdapter = {
             this.id,
             PARSER_VERSION,
             entry.path,
-            { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+            { size: entry.size, mtimeMs: entry.mtimeMs, ctimeMs: entry.ctimeMs, fp },
             windowKey,
             opts.nowMs
           )
@@ -191,12 +192,20 @@ export const codexAdapter: ToolAdapter = {
 
       const dates = new Set<string>();
       const seenCallIds = new Set<string>();
-      const verifyCalls = new Map<string, "attempted" | "passed" | "failed">();
+      const verifyCalls = new Map<string, "attempted" | "passed" | "failed" | "conflict">();
+      const verifyCallIdBufs = new Map<string, Buffer>();
       let lastVerifyCallId: string | null = null;
       let prevTotalInput = 0;
       let prevTotalCached = 0;
       let prevTotalOutput = 0;
-      let sawTotalTokenUsage = false;
+      let cumTurns = 0;
+      let cumInput = 0;
+      let cumCached = 0;
+      let cumOutput = 0;
+      let pendingTurns = 0;
+      let pendingInput = 0;
+      let pendingCached = 0;
+      let pendingOutput = 0;
       let turnContextCount = 0;
 
       const fileData: CodexCachedFile = {
@@ -243,8 +252,12 @@ export const codexAdapter: ToolAdapter = {
 
           if (type === "session_meta") {
             // Metadata model is stored only as fallback — never added into turn_context tier counts!
+            // Record its timestamp so reverse-clock scans invalidate stale fallback tiers.
             if (tc.kind === "ok" && typeof payload.model === "string") {
               fileData.sessionMetaTier = classifyModelTier(payload.model);
+              if (tc.ms !== null && (fileData.latestIncludedTsMs === null || tc.ms > fileData.latestIncludedTsMs)) {
+                fileData.latestIncludedTsMs = tc.ms;
+              }
             }
             return;
           }
@@ -260,7 +273,6 @@ export const codexAdapter: ToolAdapter = {
             if (type === "event_msg" && payload.type === "token_count" && payload.info && typeof payload.info === "object") {
               const info = payload.info as Record<string, unknown>;
               if (info.total_token_usage && typeof info.total_token_usage === "object") {
-                sawTotalTokenUsage = true;
                 const tu = info.total_token_usage as Record<string, unknown>;
                 const nIn = Number(tu.input_tokens);
                 const nCa = Number(tu.cached_input_tokens);
@@ -309,7 +321,11 @@ export const codexAdapter: ToolAdapter = {
             if (evType === "token_count" && payload.info && typeof payload.info === "object") {
               const info = payload.info as Record<string, unknown>;
               if (info.total_token_usage && typeof info.total_token_usage === "object") {
-                sawTotalTokenUsage = true;
+                // Cumulative total_token_usage subsumes any preceding last_token_usage-only increments.
+                pendingTurns = 0;
+                pendingInput = 0;
+                pendingCached = 0;
+                pendingOutput = 0;
                 const tu = info.total_token_usage as Record<string, unknown>;
                 const totalIn = Number(tu.input_tokens) || 0;
                 const totalCached = Number(tu.cached_input_tokens) || 0;
@@ -324,12 +340,12 @@ export const codexAdapter: ToolAdapter = {
                   const clampedCached = Math.min(deltaCached, deltaIn);
                   fileData.hasActivity = true;
                   dates.add(iso);
-                  fileData.tokenTurns += 1;
-                  fileData.inputTokens += Math.max(0, deltaIn - clampedCached);
-                  fileData.cacheReadTokens += clampedCached;
-                  fileData.outputTokens += deltaOut;
+                  cumTurns += 1;
+                  cumInput += Math.max(0, deltaIn - clampedCached);
+                  cumCached += clampedCached;
+                  cumOutput += deltaOut;
                 }
-              } else if (!sawTotalTokenUsage && info.last_token_usage && typeof info.last_token_usage === "object") {
+              } else if (info.last_token_usage && typeof info.last_token_usage === "object") {
                 const lu = info.last_token_usage as Record<string, unknown>;
                 const inp = Number(lu.input_tokens) || 0;
                 const cached = Math.min(Number(lu.cached_input_tokens) || 0, inp);
@@ -337,10 +353,10 @@ export const codexAdapter: ToolAdapter = {
                 if (inp + out > 0) {
                   fileData.hasActivity = true;
                   dates.add(iso);
-                  fileData.tokenTurns += 1;
-                  fileData.inputTokens += Math.max(0, inp - cached);
-                  fileData.cacheReadTokens += cached;
-                  fileData.outputTokens += out;
+                  pendingTurns += 1;
+                  pendingInput += Math.max(0, inp - cached);
+                  pendingCached += cached;
+                  pendingOutput += out;
                 }
               }
             }
@@ -361,14 +377,15 @@ export const codexAdapter: ToolAdapter = {
                   /(?:^|\r?\n)\s*(?:process\s+exited\s+with\s+code\s+|exit(?:ed|_code)?["']?\s*[:=]\s*)[1-9]\d*\b/im.test(
                     outStr
                   );
-                if (hasExit0 && hasExitNonZero) {
-                  verifyCalls.set(callId, "attempted");
+                const prev = verifyCalls.get(callId);
+                if (prev === "conflict") {
+                  // Keep conflicting outcome irreversible for this call_id.
+                } else if (hasExit0 && hasExitNonZero) {
+                  verifyCalls.set(callId, "conflict");
                 } else if (hasExit0) {
-                  const prev = verifyCalls.get(callId);
-                  verifyCalls.set(callId, prev === "failed" ? "attempted" : "passed");
+                  verifyCalls.set(callId, prev === "failed" ? "conflict" : "passed");
                 } else if (hasExitNonZero) {
-                  const prev = verifyCalls.get(callId);
-                  verifyCalls.set(callId, prev === "passed" ? "attempted" : "failed");
+                  verifyCalls.set(callId, prev === "passed" ? "conflict" : "failed");
                 }
               }
               return;
@@ -414,6 +431,7 @@ export const codexAdapter: ToolAdapter = {
                     fileData.verifyAttemptedAfterLastEdit = true;
                     if (callId) {
                       verifyCalls.set(callId, "attempted");
+                      verifyCallIdBufs.set(callId, Buffer.from(callId, "utf8"));
                       lastVerifyCallId = callId;
                     } else {
                       lastVerifyCallId = null;
@@ -432,14 +450,43 @@ export const codexAdapter: ToolAdapter = {
             }
           }
         },
-        { byteMatchers: BYTE_MATCHERS }
+        {
+          byteFilter: (lineBuf) => {
+            if (hasAsciiUnicodeEscape(lineBuf)) return true;
+            const isOutput =
+              lineBuf.indexOf(B_FUNC_CALL_OUTPUT) !== -1 || lineBuf.indexOf(B_CUSTOM_CALL_OUTPUT) !== -1;
+            if (isOutput) {
+              if (verifyCallIdBufs.size > 0) {
+                for (const idBuf of verifyCallIdBufs.values()) {
+                  if (lineBuf.indexOf(idBuf) !== -1) return true;
+                }
+              }
+              return false;
+            }
+            return (
+              lineBuf.indexOf(B_SESSION_META) !== -1 ||
+              lineBuf.indexOf(B_TURN_CONTEXT) !== -1 ||
+              lineBuf.indexOf(B_TOKEN_COUNT) !== -1 ||
+              lineBuf.indexOf(B_COLLAB_MODE) !== -1 ||
+              lineBuf.indexOf(B_FUNCTION_CALL) !== -1 ||
+              lineBuf.indexOf(B_CUSTOM_TOOL_CALL) !== -1 ||
+              lineBuf.indexOf(B_LOCAL_SHELL_CALL) !== -1 ||
+              lineBuf.indexOf(B_TASK_STARTED) !== -1
+            );
+          },
+        }
       );
+
+      fileData.tokenTurns = cumTurns + pendingTurns;
+      fileData.inputTokens = cumInput + pendingInput;
+      fileData.cacheReadTokens = cumCached + pendingCached;
+      fileData.outputTokens = cumOutput + pendingOutput;
 
       if (fileData.verifyAttemptedAfterLastEdit) {
         if (lastVerifyCallId && verifyCalls.has(lastVerifyCallId)) {
           const outcome = verifyCalls.get(lastVerifyCallId);
           if (outcome === "passed") fileData.verifyPassedAfterLastEdit = true;
-          else if (outcome === "attempted") fileData.verifyUnknownAfterLastEdit = true;
+          else if (outcome === "attempted" || outcome === "conflict") fileData.verifyUnknownAfterLastEdit = true;
         } else {
           fileData.verifyUnknownAfterLastEdit = true;
         }
@@ -454,12 +501,17 @@ export const codexAdapter: ToolAdapter = {
 
       if (!fileData.readFailed && fp) {
         const after = statRegularFile(entry.path);
-        if (after && after.size === entry.size && after.mtimeMs === entry.mtimeMs) {
+        if (
+          after &&
+          after.size === entry.size &&
+          after.mtimeMs === entry.mtimeMs &&
+          (entry.ctimeMs === undefined || after.ctimeMs === entry.ctimeMs)
+        ) {
           opts.cache?.set(
             this.id,
             PARSER_VERSION,
             entry.path,
-            { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+            { size: entry.size, mtimeMs: entry.mtimeMs, ctimeMs: after.ctimeMs, fp },
             fileData,
             windowKey,
             fileData.earliestFutureTsMs,

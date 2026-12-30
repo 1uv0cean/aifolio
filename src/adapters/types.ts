@@ -285,12 +285,12 @@ export function readJsonSafe<T = Record<string, unknown>>(filePath: string): T |
   }
 }
 
-export function statRegularFile(filePath: string): { size: number; mtimeMs: number } | null {
+export function statRegularFile(filePath: string): { size: number; mtimeMs: number; ctimeMs: number } | null {
   try {
     if (isUncPath(filePath)) return null;
     const lst = fs.lstatSync(filePath);
     if (lst.isSymbolicLink() || !lst.isFile()) return null;
-    return { size: lst.size, mtimeMs: lst.mtimeMs };
+    return { size: lst.size, mtimeMs: lst.mtimeMs, ctimeMs: lst.ctimeMs };
   } catch {
     return null;
   }
@@ -350,6 +350,7 @@ export interface WalkFileEntry {
   path: string;
   size: number;
   mtimeMs: number;
+  ctimeMs?: number;
 }
 
 export interface WalkFilesOptions {
@@ -442,7 +443,7 @@ export function walkFilesSafe(rootDir: string, opts: WalkFilesOptions): WalkFile
             continue;
           }
           if (lst.mtimeMs < minMtimeMs) continue;
-          result.files.push({ path: fullPath, size: lst.size, mtimeMs: lst.mtimeMs });
+          result.files.push({ path: fullPath, size: lst.size, mtimeMs: lst.mtimeMs, ctimeMs: lst.ctimeMs });
         } catch {
           result.skippedUnreadable += 1;
         }
@@ -587,7 +588,7 @@ export async function walkFilesSafeAsync(
                 return;
               }
               if (lst.mtimeMs < minMtimeMs) return;
-              result.files.push({ path: fullPath, size: lst.size, mtimeMs: lst.mtimeMs });
+              result.files.push({ path: fullPath, size: lst.size, mtimeMs: lst.mtimeMs, ctimeMs: lst.ctimeMs });
             } catch {
               result.skippedUnreadable += 1;
             }
@@ -638,6 +639,30 @@ const LF = 0x0a;
 const CR = 0x0d;
 const B_ESCAPED_U = Buffer.from("\\u");
 
+/**
+ * Detects JSON Unicode escapes targeting printable ASCII (\u0020..\u007f) so
+ * pre-filters never miss escaped JSON keys/values/IDs while still ignoring ANSI
+ * escapes (\u001b) and non-ASCII Unicode sequences (e.g. \uac00).
+ */
+export function hasAsciiUnicodeEscape(buf: Buffer): boolean {
+  let from = 0;
+  while (from <= buf.length - 6) {
+    const idx = buf.indexOf(B_ESCAPED_U, from);
+    if (idx === -1) return false;
+    if (
+      idx + 5 < buf.length &&
+      buf[idx + 2] === 0x30 &&
+      buf[idx + 3] === 0x30 &&
+      buf[idx + 4] >= 0x32 &&
+      buf[idx + 4] <= 0x37
+    ) {
+      return true;
+    }
+    from = idx + 2;
+  }
+  return false;
+}
+
 export interface StreamJsonlStats {
   oversizedLines: number;
   parseErrors: number;
@@ -685,7 +710,7 @@ export async function streamJsonlBytes(
       if (
         byteMatchers &&
         byteMatchers.length > 0 &&
-        trimmed.indexOf(B_ESCAPED_U) === -1 &&
+        !hasAsciiUnicodeEscape(trimmed) &&
         !bufferMatchesAny(trimmed, byteMatchers)
       ) {
         return;

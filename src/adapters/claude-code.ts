@@ -87,7 +87,7 @@ async function parseFilesWithWorkerPool(
   workerScript: string
 ): Promise<Map<string, ClaudeCachedFile>> {
   const cpuCount = typeof os.availableParallelism === "function" ? os.availableParallelism() : 4;
-  const workerCount = Math.min(2, Math.max(1, cpuCount - 1), Math.ceil(entries.length / 8));
+  const workerCount = Math.min(3, Math.max(1, cpuCount - 1), Math.ceil(entries.length / 8));
   const buckets: WalkFileEntry[][] = Array.from({ length: workerCount }, () => []);
   const sorted = [...entries].sort((a, b) => b.size - a.size);
   const bucketBytes = new Array<number>(workerCount).fill(0);
@@ -112,7 +112,7 @@ async function parseFilesWithWorkerPool(
             let settled = false;
             const w = new Worker(workerScript, {
               workerData: { files: bucket.map((x) => x.path), cutoffMs, nowMs },
-              resourceLimits: { maxOldGenerationSizeMb: 48, maxYoungGenerationSizeMb: 16 },
+              resourceLimits: { maxOldGenerationSizeMb: 44, maxYoungGenerationSizeMb: 12 },
             });
             workers.push(w);
             const timer = setTimeout(() => {
@@ -248,7 +248,7 @@ export const claudeCodeAdapter: ToolAdapter = {
             this.id,
             PARSER_VERSION,
             entry.path,
-            { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+            { size: entry.size, mtimeMs: entry.mtimeMs, ctimeMs: entry.ctimeMs, fp },
             windowKey,
             opts.nowMs
           )
@@ -263,12 +263,17 @@ export const claudeCodeAdapter: ToolAdapter = {
     const cacheIfStable = (entry: WalkFileEntry & { fp: string }, data: ClaudeCachedFile) => {
       if (data.readFailed || !entry.fp) return;
       const after = statRegularFile(entry.path);
-      if (after && after.size === entry.size && after.mtimeMs === entry.mtimeMs) {
+      if (
+        after &&
+        after.size === entry.size &&
+        after.mtimeMs === entry.mtimeMs &&
+        (entry.ctimeMs === undefined || after.ctimeMs === entry.ctimeMs)
+      ) {
         opts.cache?.set(
           this.id,
           PARSER_VERSION,
           entry.path,
-          { size: entry.size, mtimeMs: entry.mtimeMs, fp: entry.fp },
+          { size: entry.size, mtimeMs: entry.mtimeMs, ctimeMs: after.ctimeMs, fp: entry.fp },
           data,
           windowKey,
           data.earliestFutureTsMs,

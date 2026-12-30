@@ -219,6 +219,37 @@ async function runPublish(
   process.stdout.write("\n");
 }
 
+async function scanAndBuild(args: CliArgs, startedAt: number, useCache: boolean) {
+  const now = new Date(startedAt);
+  const scanOpts = buildDefaultScanOptions(args.period, {
+    cwd: process.cwd(),
+    nowMs: startedAt,
+    useCache,
+  });
+  const signals = await runAllAdapters(scanOpts);
+
+  const windowStartIso = new Date(windowToStartMs(args.period, startedAt)).toISOString().slice(0, 10);
+  const gitCrossCheck = args.withGit ? collectGitCrossCheck(process.cwd(), windowStartIso) : undefined;
+
+  const submission = buildSubmissionFromSignals(signals, {
+    window: args.period,
+    showCost: args.showCost,
+    gitCrossCheck,
+    excludeTools: args.excludeTools,
+    now,
+    workspaceScope: {
+      projectDirsScanned: scanOpts.projectDirs.length,
+      projectDirsCapped: scanOpts.projectDirsCapped,
+    },
+  });
+  if (submission.tools.length === 0) {
+    throw new Error("All tools were excluded locally; nothing to aggregate.");
+  }
+
+  const payload = reduceSubmissionV2(submission);
+  return { submission, payload, elapsedMs: Date.now() - startedAt };
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -253,35 +284,9 @@ async function main(): Promise<void> {
     throw new Error("Non-interactive publish requires --yes to explicitly confirm upload consent.");
   }
 
-  const startedAt = Date.now();
-  const now = new Date(startedAt);
-  const scanOpts = buildDefaultScanOptions(args.period, {
-    cwd: process.cwd(),
-    nowMs: startedAt,
-    useCache: !args.noCache,
-  });
-  const signals = await runAllAdapters(scanOpts);
-
-  const windowStartIso = new Date(windowToStartMs(args.period, startedAt)).toISOString().slice(0, 10);
-  const gitCrossCheck = args.withGit ? collectGitCrossCheck(process.cwd(), windowStartIso) : undefined;
-
-  const submission = buildSubmissionFromSignals(signals, {
-    window: args.period,
-    showCost: args.showCost,
-    gitCrossCheck,
-    excludeTools: args.excludeTools,
-    now,
-    workspaceScope: {
-      projectDirsScanned: scanOpts.projectDirs.length,
-      projectDirsCapped: scanOpts.projectDirsCapped,
-    },
-  });
-  if (submission.tools.length === 0) {
-    throw new Error("All tools were excluded locally; nothing to aggregate.");
-  }
-
-  const payload = reduceSubmissionV2(submission);
-  const elapsedMs = Date.now() - startedAt;
+  // Always perform a fresh uncached scan on --publish so uploaded scores cannot come from stale cache entries.
+  const initialUseCache = !args.noCache && !args.publish;
+  const { submission, payload, elapsedMs } = await scanAndBuild(args, Date.now(), initialUseCache);
 
   if (args.json) {
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
@@ -316,7 +321,18 @@ async function main(): Promise<void> {
       .trim()
       .toLowerCase();
     if (answer === "u") {
-      await runPublish(submission, payload, args);
+      let uploadSub = submission;
+      let uploadPayload = payload;
+      if (initialUseCache) {
+        const fresh = await scanAndBuild(args, Date.now(), false);
+        uploadSub = fresh.submission;
+        uploadPayload = fresh.payload;
+        if (fresh.payload.contentDigest !== payload.contentDigest) {
+          process.stdout.write("\n  Refreshed summary from a fresh uncached scan before upload:\n");
+          process.stdout.write(formatTerminalSummary(fresh.payload, fresh.elapsedMs));
+        }
+      }
+      await runPublish(uploadSub, uploadPayload, args);
     } else if (answer === "p") {
       process.stdout.write(`\n${JSON.stringify(payload, null, 2)}\n`);
     } else if (answer === "l" || answer === "") {
