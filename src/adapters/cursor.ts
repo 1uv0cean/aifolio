@@ -5,12 +5,12 @@ import { listTables, openReadOnlySqlite } from "../sqlite.js";
 import {
   addMcpCategory,
   addUnique,
-  countDirEntries,
+  countNonEmptyEntries,
   createEmptySignal,
   getIdeUserDir,
+  isNonEmptyRegularFile,
   readJsonSafe,
-  toDateBucket,
-  walkFiles,
+  walkFilesSafe,
   type AdapterScanOptions,
   type ToolAdapter,
   type ToolScanSignal,
@@ -22,18 +22,16 @@ function extractCursorMcp(filePath: string, signal: ToolScanSignal, seen: Set<st
   for (const name of Object.keys(cfg.mcpServers as Record<string, unknown>)) {
     if (seen.has(name)) continue;
     seen.add(name);
-    signal.harness.mcpCount += 1;
+    signal.harness.mcpRegistrations += 1;
     addMcpCategory(signal.harness.mcpCategories, categorizeMcpServer(name));
   }
 }
 
 export const cursorAdapter: ToolAdapter = {
   id: "cursor",
-  name: "Cursor",
-  kind: "IDE",
 
   async scan(opts: AdapterScanOptions): Promise<ToolScanSignal> {
-    const signal = createEmptySignal(this.id, this.name, this.kind);
+    const signal = createEmptySignal(this.id);
     const seenMcp = new Set<string>();
     const userDir = getIdeUserDir(opts, "Cursor");
     const globalDb = path.join(userDir, "globalStorage", "state.vscdb");
@@ -42,11 +40,13 @@ export const cursorAdapter: ToolAdapter = {
     extractCursorMcp(path.join(opts.homeDir, ".cursor", "mcp.json"), signal, seenMcp);
 
     for (const projDir of opts.projectDirs) {
-      if (fs.existsSync(path.join(projDir, ".cursorrules"))) {
+      if (isNonEmptyRegularFile(path.join(projDir, ".cursorrules"))) {
         signal.harness.instructionFiles += 1;
         addUnique(signal.harness.instructionTypes, ".cursorrules");
       }
-      const mdcCount = countDirEntries(path.join(projDir, ".cursor", "rules"));
+      const mdcCount = countNonEmptyEntries(path.join(projDir, ".cursor", "rules"), {
+        allowedExtensions: [".mdc", ".md"],
+      });
       if (mdcCount > 0) {
         signal.harness.instructionFiles += mdcCount;
         addUnique(signal.harness.instructionTypes, ".cursor/rules");
@@ -54,87 +54,78 @@ export const cursorAdapter: ToolAdapter = {
       extractCursorMcp(path.join(projDir, ".cursor", "mcp.json"), signal, seenMcp);
     }
 
-    const dbFiles: string[] = [];
-    if (fs.existsSync(globalDb)) dbFiles.push(globalDb);
-    dbFiles.push(
-      ...walkFiles(
-        workspaceDir,
-        (fullPath, stat) => path.basename(fullPath) === "state.vscdb" && stat.mtimeMs >= opts.cutoffMs,
-        2,
-        150
-      )
-    );
+    const dbPaths: string[] = [];
+    if (fs.existsSync(globalDb)) dbPaths.push(globalDb);
+    const walked = walkFilesSafe(workspaceDir, {
+      maxDepth: 2,
+      maxFiles: 150,
+      maxVisitedEntries: 3000,
+      minMtimeMs: opts.cutoffMs,
+      matchName: (_full, name) => name === "state.vscdb",
+    });
+    signal.coverage.truncated ||= walked.truncated;
+    signal.coverage.skippedUnreadable += walked.skippedUnreadable;
+    signal.coverage.skippedSymlinks += walked.skippedSymlinks;
+    dbPaths.push(...walked.files.map((f) => f.path));
 
-    if (dbFiles.length === 0 && signal.harness.instructionFiles === 0 && signal.harness.mcpCount === 0) {
-      return signal;
-    }
+    let composerKeys = 0;
+    let chatKeys = 0;
+    let anyDbError = false;
 
-    let composerSessions = 0;
-    let chatSessions = 0;
-
-    for (const dbFile of dbFiles) {
-      const db = await openReadOnlySqlite(dbFile);
-      if (!db) continue;
+    for (const dbFile of dbPaths) {
+      const opened = await openReadOnlySqlite(dbFile);
+      if (opened.status === "locked" || opened.status === "unsupported_wal" || opened.status === "error") {
+        anyDbError = true;
+        signal.coverage.skippedUnreadable += 1;
+        continue;
+      }
+      if (!opened.db) continue;
       try {
-        const tables = listTables(db);
-        const statMtime = (() => {
-          try {
-            return fs.statSync(dbFile).mtimeMs;
-          } catch {
-            return Date.now();
-          }
-        })();
-
+        const tables = listTables(opened.db);
         if (tables.has("cursorDiskKV")) {
-          // Only read key names and count — never store raw composer text.
-          const rows = db.queryAll<{ cnt: number }>(
+          const rows = opened.db.queryAll<{ cnt: number }>(
             "SELECT COUNT(*) AS cnt FROM cursorDiskKV WHERE key LIKE 'composerData:%'"
           );
-          const count = Number(rows[0]?.cnt ?? 0);
-          if (count > 0) {
-            composerSessions += count;
-            const date = toDateBucket(statMtime);
-            if (date) signal.activeDates[date] = (signal.activeDates[date] ?? 0) + Math.min(count, 10);
-          }
+          composerKeys += Number(rows[0]?.cnt ?? 0);
         }
-
         if (tables.has("ItemTable")) {
-          const rows = db.queryAll<{ key: string }>(
+          const rows = opened.db.queryAll<{ key: string }>(
             "SELECT key FROM ItemTable WHERE key IN ('workbench.panel.aichat.view.aichat.chatdata', 'composer.composerData', 'aiService.generations')"
           );
           for (const row of rows) {
-            if (row.key.includes("composer")) composerSessions += 1;
-            else chatSessions += 1;
-            const date = toDateBucket(statMtime);
-            if (date) signal.activeDates[date] = (signal.activeDates[date] ?? 0) + 1;
+            if (row.key.includes("composer")) composerKeys += 1;
+            else chatKeys += 1;
           }
         }
       } catch {
-        // Skip unreadable Cursor DB schema variants.
+        anyDbError = true;
+        signal.coverage.skippedUnreadable += 1;
       } finally {
-        db.close();
+        opened.db.close();
       }
     }
 
-    signal.sessions = composerSessions + chatSessions;
-    if (signal.sessions > 0 || signal.harness.instructionFiles > 0 || signal.harness.mcpCount > 0 || fs.existsSync(userDir)) {
-      signal.detected = true;
-    }
-
-    if (composerSessions > 0) {
-      addUnique(signal.modes, "Composer");
-      signal.spectrum.feature += composerSessions;
-    }
-    if (signal.harness.instructionTypes.length > 0) addUnique(signal.modes, "Rules");
-    if (chatSessions > 0) {
-      addUnique(signal.modes, "Chat");
-      signal.spectrum.debug += chatSessions;
-    }
+    // Strict metadata-only classification: ZERO fabricated toolCalls, tiers, or spectrum!
+    signal.sessions = composerKeys + chatKeys;
     if (signal.sessions > 0) {
-      signal.agentic.tasks += signal.sessions;
-      signal.agentic.totalToolCalls += composerSessions * 3 + chatSessions;
-      signal.modelTiers.balanced += signal.sessions;
-      signal.note = "Metadata only (no token breakdown in SQLite)";
+      signal.detected = true;
+      signal.telemetryLevel = "metadata_only";
+      signal.reasonCode = "metadata_only_sqlite";
+      if (composerKeys > 0) addUnique(signal.modes, "composer");
+      if (chatKeys > 0) addUnique(signal.modes, "chat");
+      if (signal.harness.instructionTypes.length > 0) addUnique(signal.modes, "rules");
+    } else if (anyDbError) {
+      signal.detected = true;
+      signal.telemetryLevel = "config_only";
+      signal.reasonCode = "locked_or_unreadable";
+    } else if (
+      signal.harness.instructionFiles > 0 ||
+      signal.harness.mcpRegistrations > 0 ||
+      fs.existsSync(userDir)
+    ) {
+      signal.detected = true;
+      signal.telemetryLevel = "config_only";
+      signal.reasonCode = "no_activity_in_window";
     }
 
     return signal;

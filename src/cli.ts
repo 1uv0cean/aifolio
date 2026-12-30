@@ -1,26 +1,40 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline/promises";
-import { buildDefaultScanOptions, runAllAdapters, windowToCutoffMs } from "./adapters/index.js";
+import { buildDefaultScanOptions, runAllAdapters, windowToStartMs } from "./adapters/index.js";
 import { collectGitCrossCheck } from "./git-signal.js";
 import {
   authenticateViaDeviceFlow,
-  clearCredentials,
   DEFAULT_ENDPOINT,
   loadCredentials,
   normalizeEndpoint,
   publishPortfolio,
+  revokeAndClearCredentials,
 } from "./publish.js";
+import { reduceSubmissionV2 } from "./reducer.js";
 import { renderBadgeSvg } from "./render/badge.js";
 import { renderPortfolioHtml } from "./render/html.js";
-import { CLI_VERSION, LangOptionSchema, WindowOptionSchema, type LangOption, type WindowOption } from "./schema.js";
-import { computePortfolio } from "./scoring.js";
+import { clearScanCache } from "./scan-cache.js";
+import {
+  CLI_VERSION,
+  LangOptionSchema,
+  ToolIdSchema,
+  WindowOptionSchema,
+  type LangOption,
+  type SubmissionV2,
+  type ToolId,
+  type WindowOption,
+} from "./schema.js";
+import { buildSubmissionFromSignals } from "./scoring.js";
 import { formatTerminalSummary } from "./terminal.js";
 
 interface CliArgs {
   local: boolean;
   publish: boolean;
   logout: boolean;
+  clearCache: boolean;
+  noCache: boolean;
+  yes: boolean;
   endpoint: string;
   json: boolean;
   outDir: string;
@@ -28,6 +42,7 @@ interface CliArgs {
   lang: LangOption;
   withGit: boolean;
   showCost: boolean;
+  excludeTools: ToolId[];
   help: boolean;
   version: boolean;
 }
@@ -37,6 +52,9 @@ function parseArgs(argv: string[]): CliArgs {
     local: false,
     publish: false,
     logout: false,
+    clearCache: false,
+    noCache: false,
+    yes: false,
     endpoint: DEFAULT_ENDPOINT,
     json: false,
     outDir: path.resolve(process.cwd(), "aifolio-output"),
@@ -44,6 +62,7 @@ function parseArgs(argv: string[]): CliArgs {
     lang: "en",
     withGit: false,
     showCost: false,
+    excludeTools: [],
     help: false,
     version: false,
   };
@@ -53,6 +72,9 @@ function parseArgs(argv: string[]): CliArgs {
     if (a === "--local") args.local = true;
     else if (a === "--publish") args.publish = true;
     else if (a === "--logout") args.logout = true;
+    else if (a === "--clear-cache") args.clearCache = true;
+    else if (a === "--no-cache") args.noCache = true;
+    else if (a === "--yes" || a === "-y") args.yes = true;
     else if (a === "--json") args.json = true;
     else if (a === "--with-git") args.withGit = true;
     else if (a === "--show-cost") args.showCost = true;
@@ -70,6 +92,10 @@ function parseArgs(argv: string[]): CliArgs {
       const parsed = LangOptionSchema.safeParse(argv[++i]);
       if (!parsed.success) throw new Error("Invalid --lang. Use en or ko.");
       args.lang = parsed.data;
+    } else if (a === "--exclude-tool" && argv[i + 1]) {
+      const parsed = ToolIdSchema.safeParse(argv[++i]);
+      if (!parsed.success) throw new Error("Invalid --exclude-tool id.");
+      if (!args.excludeTools.includes(parsed.data)) args.excludeTools.push(parsed.data);
     } else {
       throw new Error(`Unknown option: ${a}`);
     }
@@ -80,22 +106,26 @@ function parseArgs(argv: string[]): CliArgs {
 
 function printHelp(): void {
   process.stdout.write(`
-aifolio v${CLI_VERSION} — Evidence-first AI engineering capability portfolio CLI
+aifolio v${CLI_VERSION} — Self-reported AI coding workflow portfolio CLI (Methodology v2.0)
 
 Usage:
   aifolio [options]
 
 Options:
-  --publish              Sign in via GitHub Device Flow and publish to hyerok.com/aifolio
-  --endpoint <url>       Override publish server (default: ${DEFAULT_ENDPOINT})
-  --logout               Remove saved local publish credentials
+  --publish              Sign in via GitHub Device Flow and publish aggregates to server
+  --endpoint <url>       Override publish server HTTPS origin (default: ${DEFAULT_ENDPOINT})
+  --yes, -y              Skip interactive publish consent prompt
+  --exclude-tool <id>    Exclude a tool locally BEFORE aggregation/upload (repeatable)
+  --logout               Revoke remote CLI token (when online) and remove local credentials
+  --no-cache             Disable incremental local aggregate cache for this run
+  --clear-cache          Delete saved local aggregate cache and exit
   --local                Save offline aifolio.html, aifolio-badge.svg, and aifolio.json
   --out <dir>            Output directory (default: ./aifolio-output)
-  --json                 Print anonymized JSON payload only to stdout
+  --json                 Print self-reported JSON payload only to stdout (no network)
   --period <window>      90d | 180d | 365d | all (default: 180d)
   --lang <en|ko>         Initial display language in HTML (default: en)
-  --with-git             Include local git commit & test-file ratio metadata (no names)
-  --show-cost            Include coarse total token bucket (hidden by default)
+  --with-git             Include current-repo, all-author git commit/test ratio (unscored)
+  --show-cost            Include coarse token volume range bucket (hidden by default)
   -v, --version          Print version
   -h, --help             Show help
 `);
@@ -103,7 +133,7 @@ Options:
 
 function saveLocalArtifacts(
   outDir: string,
-  payload: ReturnType<typeof computePortfolio>,
+  payload: ReturnType<typeof reduceSubmissionV2>,
   lang: LangOption
 ): { htmlPath: string; badgePath: string; jsonPath: string } {
   fs.mkdirSync(outDir, { recursive: true });
@@ -118,14 +148,46 @@ function saveLocalArtifacts(
   return { htmlPath, badgePath, jsonPath };
 }
 
+function printPublishDisclosure(endpoint: string, payload: ReturnType<typeof reduceSubmissionV2>, excluded: ToolId[]): void {
+  process.stdout.write(`\n  Publish disclosure:\n`);
+  process.stdout.write(`    Destination : ${endpoint}/api/aifolio-profile\n`);
+  process.stdout.write(`    Linked ID   : Your GitHub account (default visibility: public)\n`);
+  process.stdout.write(`    Data sent   : Anonymized daily session counts, tool modes, workflow ratios\n`);
+  process.stdout.write(`    Never sent  : Prompts, source code, file/repo paths, raw MCP names\n`);
+  if (excluded.length > 0) {
+    process.stdout.write(`    Excluded    : ${excluded.join(", ")} (removed locally before upload)\n`);
+  }
+  if (payload.eligibility.excludedMetadataTools.length > 0) {
+    process.stdout.write(`    Unscored    : ${payload.eligibility.excludedMetadataTools.join(", ")} (metadata only)\n`);
+  }
+  process.stdout.write("\n");
+}
+
 async function runPublish(
-  payload: ReturnType<typeof computePortfolio>,
-  endpoint: string
+  submission: SubmissionV2,
+  payload: ReturnType<typeof reduceSubmissionV2>,
+  args: CliArgs
 ): Promise<void> {
-  let creds = loadCredentials(endpoint);
+  if (!args.yes) {
+    printPublishDisclosure(args.endpoint, payload, args.excludeTools);
+    if (process.stdin.isTTY) {
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        const confirm = (await rl.question(`  Upload aggregates to ${args.endpoint}? [y/N] > `)).trim().toLowerCase();
+        if (confirm !== "y" && confirm !== "yes") {
+          process.stdout.write("  Cancelled.\n\n");
+          return;
+        }
+      } finally {
+        rl.close();
+      }
+    }
+  }
+
+  let creds = loadCredentials(args.endpoint);
   if (!creds) {
     creds = await authenticateViaDeviceFlow({
-      endpoint,
+      endpoint: args.endpoint,
       onPrompt: ({ verificationUri, userCode }) => {
         process.stdout.write(`\n  Sign in with GitHub:\n`);
         process.stdout.write(`    Open : ${verificationUri}\n`);
@@ -134,11 +196,18 @@ async function runPublish(
       },
     });
   }
-  const result = await publishPortfolio(payload, { endpoint, token: creds.token });
-  process.stdout.write(`\n  Published successfully!\n`);
+  const result = await publishPortfolio(submission, payload, {
+    endpoint: args.endpoint,
+    token: creds.token,
+  });
+  process.stdout.write(`\n  Published self-reported portfolio!\n`);
   process.stdout.write(`    URL   : ${result.url}\n`);
   process.stdout.write(`    Badge : ![aifolio](${result.badgeUrl})\n`);
-  process.stdout.write(`    OG    : ${result.ogUrl}\n\n`);
+  process.stdout.write(`    OG    : ${result.ogUrl}\n`);
+  if (result.cachePending) {
+    process.stdout.write(`    Note  : CDN cache withdrawal is pending; changes may take a few seconds.\n`);
+  }
+  process.stdout.write("\n");
 }
 
 async function main(): Promise<void> {
@@ -151,25 +220,63 @@ async function main(): Promise<void> {
     process.stdout.write(`${CLI_VERSION}\n`);
     return;
   }
+  if (args.clearCache) {
+    const removed = clearScanCache();
+    process.stdout.write(removed ? "Cleared local scan cache.\n" : "No local scan cache found.\n");
+    return;
+  }
   if (args.logout) {
-    const removed = clearCredentials();
-    process.stdout.write(removed ? "Removed saved aifolio credentials.\n" : "No saved credentials found.\n");
+    const res = await revokeAndClearCredentials(args.endpoint);
+    if (!res.localRemoved) {
+      process.stdout.write("No saved credentials found.\n");
+    } else if (res.remoteRevoked) {
+      process.stdout.write("Revoked remote CLI token and removed local credentials.\n");
+    } else {
+      process.stdout.write("Removed local credentials (remote revocation unreachable; revoke in dashboard if needed).\n");
+    }
     return;
   }
 
   const startedAt = Date.now();
-  const scanOpts = buildDefaultScanOptions(args.period, { cwd: process.cwd() });
+  const now = new Date(startedAt);
+  const scanOpts = buildDefaultScanOptions(args.period, {
+    cwd: process.cwd(),
+    nowMs: startedAt,
+    useCache: !args.noCache,
+  });
   const signals = await runAllAdapters(scanOpts);
 
-  const cutoffMs = windowToCutoffMs(args.period);
-  const cutoffIso = cutoffMs > 0 ? new Date(cutoffMs).toISOString().slice(0, 10) : undefined;
-  const gitCrossCheck = args.withGit ? collectGitCrossCheck(process.cwd(), cutoffIso) : undefined;
+  const windowStartIso = new Date(windowToStartMs(args.period, startedAt)).toISOString().slice(0, 10);
+  const gitCrossCheck = args.withGit ? collectGitCrossCheck(process.cwd(), windowStartIso) : undefined;
 
-  const payload = computePortfolio(signals, {
+  const excludeSet = new Set<ToolId>(args.excludeTools);
+  const rawSubmission = buildSubmissionFromSignals(signals, {
     window: args.period,
     showCost: args.showCost,
     gitCrossCheck,
+    now,
+    scanCoverage: {
+      truncated: signals.some((s) => s.coverage.truncated),
+      skippedUnreadable: signals.reduce((a, s) => a + s.coverage.skippedUnreadable, 0),
+      skippedSymlinks: signals.reduce((a, s) => a + s.coverage.skippedSymlinks, 0),
+      skippedOversizedLines: signals.reduce((a, s) => a + s.coverage.skippedOversizedLines, 0),
+      skippedArchives: signals.reduce((a, s) => a + s.coverage.skippedArchives, 0),
+      undatedRecords: signals.reduce((a, s) => a + s.coverage.undatedRecords, 0),
+      projectDirsScanned: scanOpts.projectDirs.length,
+      projectDirsCapped: scanOpts.projectDirsCapped,
+    },
   });
+
+  // Apply local exclusion strictly BEFORE creating the upload submission and payload!
+  const filteredSubmission: SubmissionV2 = {
+    ...rawSubmission,
+    tools: rawSubmission.tools.filter((t) => !excludeSet.has(t.id)),
+  };
+  if (filteredSubmission.tools.length === 0) {
+    throw new Error("All tools were excluded locally; nothing to aggregate.");
+  }
+
+  const payload = reduceSubmissionV2(filteredSubmission);
   const elapsedMs = Date.now() - startedAt;
 
   if (args.json) {
@@ -180,7 +287,7 @@ async function main(): Promise<void> {
   process.stdout.write(formatTerminalSummary(payload, elapsedMs));
 
   if (args.publish) {
-    await runPublish(payload, args.endpoint);
+    await runPublish(filteredSubmission, payload, args);
     if (args.local) {
       const saved = saveLocalArtifacts(args.outDir, payload, args.lang);
       process.stdout.write(`  Also saved local copy: ${saved.htmlPath}\n\n`);
@@ -200,12 +307,12 @@ async function main(): Promise<void> {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
     const answer = (
-      await rl.question("  [u] Publish to hyerok.com/aifolio  [l] Save local HTML & SVG  [p] Inspect JSON  [q] Quit > ")
+      await rl.question(`  [u] Publish to ${args.endpoint}  [l] Save local HTML & SVG  [p] Inspect JSON  [q] Quit > `)
     )
       .trim()
       .toLowerCase();
     if (answer === "u") {
-      await runPublish(payload, args.endpoint);
+      await runPublish(filteredSubmission, payload, args);
     } else if (answer === "p") {
       process.stdout.write(`\n${JSON.stringify(payload, null, 2)}\n`);
     } else if (answer === "l" || answer === "") {

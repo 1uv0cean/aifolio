@@ -6,8 +6,8 @@ import {
   addMcpCategory,
   addUnique,
   createEmptySignal,
+  getTimestampMs,
   readJsonSafe,
-  toDateBucket,
   type AdapterScanOptions,
   type ToolAdapter,
   type ToolScanSignal,
@@ -15,11 +15,9 @@ import {
 
 export const opencodeAdapter: ToolAdapter = {
   id: "opencode",
-  name: "OpenCode",
-  kind: "CLI",
 
   async scan(opts: AdapterScanOptions): Promise<ToolScanSignal> {
-    const signal = createEmptySignal(this.id, this.name, this.kind);
+    const signal = createEmptySignal(this.id);
     const seenMcp = new Set<string>();
     const dbCandidates = [
       path.join(opts.localAppDataDir, "opencode", "opencode.db"),
@@ -31,73 +29,74 @@ export const opencodeAdapter: ToolAdapter = {
       ...opts.projectDirs.map((d) => path.join(d, "opencode.json")),
     ];
 
+    let configFound = false;
     for (const cfgPath of configCandidates) {
       const cfg = readJsonSafe<Record<string, unknown>>(cfgPath);
       if (!cfg) continue;
+      configFound = true;
       if (cfg.mcp && typeof cfg.mcp === "object") {
         for (const name of Object.keys(cfg.mcp as Record<string, unknown>)) {
           if (seenMcp.has(name)) continue;
           seenMcp.add(name);
-          signal.harness.mcpCount += 1;
+          signal.harness.mcpRegistrations += 1;
           addMcpCategory(signal.harness.mcpCategories, categorizeMcpServer(name));
         }
       }
-      signal.detected = true;
     }
 
     const dbPath = dbCandidates.find((p) => fs.existsSync(p));
-    if (!dbPath) return signal;
+    let anyDbError = false;
 
-    const db = await openReadOnlySqlite(dbPath);
-    if (!db) return signal;
-
-    try {
-      const tables = listTables(db);
-      const sessionTable = tables.has("session") ? "session" : tables.has("sessions") ? "sessions" : null;
-      if (sessionTable) {
-        const cols = listColumns(db, sessionTable);
-        const tsCol = cols.has("time_created")
-          ? "time_created"
-          : cols.has("created_at")
-            ? "created_at"
-            : null;
-        const rows = db.queryAll<Record<string, unknown>>(
-          tsCol ? `SELECT ${tsCol} AS ts FROM ${sessionTable}` : `SELECT 1 AS ok FROM ${sessionTable}`
-        );
-        for (const row of rows) {
-          const ts = row.ts;
-          if (ts !== undefined && ts !== null) {
-            const ms = typeof ts === "number" ? (ts < 1e12 ? ts * 1000 : ts) : Date.parse(String(ts));
-            if (!Number.isNaN(ms) && ms < opts.cutoffMs) continue;
-            const date = toDateBucket(ts);
-            if (date) signal.activeDates[date] = (signal.activeDates[date] ?? 0) + 1;
+    if (dbPath) {
+      const opened = await openReadOnlySqlite(dbPath);
+      if (opened.status === "locked" || opened.status === "unsupported_wal" || opened.status === "error") {
+        anyDbError = true;
+        signal.coverage.skippedUnreadable += 1;
+      } else if (opened.db) {
+        try {
+          const tables = listTables(opened.db);
+          const sessionTable = tables.has("session") ? "session" : tables.has("sessions") ? "sessions" : null;
+          if (sessionTable) {
+            const cols = listColumns(opened.db, sessionTable);
+            const tsCol = cols.has("time_created")
+              ? "time_created"
+              : cols.has("created_at")
+                ? "created_at"
+                : null;
+            const rows = opened.db.queryAll<Record<string, unknown>>(
+              tsCol ? `SELECT ${tsCol} AS ts FROM ${sessionTable}` : `SELECT 1 AS ok FROM ${sessionTable}`
+            );
+            for (const row of rows) {
+              if (row.ts !== undefined && row.ts !== null) {
+                const ms = getTimestampMs(row.ts, opts.nowMs);
+                if (ms !== null && (ms < opts.cutoffMs || ms > opts.nowMs)) continue;
+              }
+              signal.sessions += 1;
+            }
           }
-          signal.sessions += 1;
+        } catch {
+          anyDbError = true;
+          signal.coverage.skippedUnreadable += 1;
+        } finally {
+          opened.db.close();
         }
       }
+    }
 
-      const partTable = tables.has("part") ? "part" : tables.has("parts") ? "parts" : null;
-      if (partTable) {
-        const cntRows = db.queryAll<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM ${partTable}`);
-        const totalParts = Number(cntRows[0]?.cnt ?? 0);
-        if (totalParts > 0) {
-          signal.agentic.totalToolCalls += Math.min(totalParts, signal.sessions * 20);
-        }
-      }
-
-      if (signal.sessions > 0) {
-        signal.detected = true;
-        signal.agentic.tasks += signal.sessions;
-        signal.modelTiers.balanced += signal.sessions;
-        signal.spectrum.feature += Math.max(1, Math.round(signal.sessions * 0.6));
-        signal.spectrum.debug += Math.max(0, Math.round(signal.sessions * 0.4));
-        addUnique(signal.modes, "Agentic");
-        signal.note = "SQLite metadata aggregate";
-      }
-    } catch {
-      // Ignore unexpected OpenCode DB schema.
-    } finally {
-      db.close();
+    // Strict metadata-only: ZERO fabricated toolCalls, tiers, or spectrum!
+    if (signal.sessions > 0) {
+      signal.detected = true;
+      signal.telemetryLevel = "metadata_only";
+      signal.reasonCode = "metadata_only_sqlite";
+      addUnique(signal.modes, "agentic");
+    } else if (anyDbError) {
+      signal.detected = true;
+      signal.telemetryLevel = "config_only";
+      signal.reasonCode = "locked_or_unreadable";
+    } else if (configFound || signal.harness.mcpRegistrations > 0) {
+      signal.detected = true;
+      signal.telemetryLevel = "config_only";
+      signal.reasonCode = "no_activity_in_window";
     }
 
     return signal;

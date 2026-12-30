@@ -3,18 +3,22 @@ import type { GitCrossCheck } from "./schema.js";
 
 const TEST_FILE_PATTERN = /(?:^|\/)(?:__tests__|tests?|spec)(?:\/|$)|\.(?:test|spec)\.[a-z0-9]+$/i;
 
+/**
+ * Optional local repository metadata cross-check.
+ * Explicitly scoped as current repository / ALL authors (never scored!).
+ */
 export function collectGitCrossCheck(cwd: string, cutoffDateIso?: string): GitCrossCheck | undefined {
   try {
-    const args = ["log", "--no-merges", "--format=__COMMIT__%cs", "--numstat"];
-    if (cutoffDateIso) {
+    const args = ["log", "--no-merges", "--max-count=5000", "--format=__COMMIT__%cs", "--numstat"];
+    if (cutoffDateIso && /^\d{4}-\d{2}-\d{2}$/.test(cutoffDateIso)) {
       args.push(`--since=${cutoffDateIso}`);
     }
     const output = execFileSync("git", args, {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
-      maxBuffer: 8 * 1024 * 1024,
-      timeout: 5000,
+      maxBuffer: 4 * 1024 * 1024,
+      timeout: 4000,
     });
 
     const activeDays = new Set<string>();
@@ -46,15 +50,13 @@ export function collectGitCrossCheck(cwd: string, cutoffDateIso?: string): GitCr
 
     return {
       enabled: true,
+      scope: "current_repo_all_authors",
       commitCount,
       activeCommitDays: activeDays.size,
-      testFileChangeRatio: totalFiles > 0 ? round3(testFiles / totalFiles) : 0,
+      testFileChangeRatio: totalFiles > 0 ? Math.round((testFiles / totalFiles) * 1000) / 1000 : 0,
+      truncated: commitCount >= 5000,
     };
   } catch {
     return undefined;
   }
-}
-
-function round3(n: number): number {
-  return Math.round(n * 1000) / 1000;
 }

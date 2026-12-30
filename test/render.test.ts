@@ -1,34 +1,35 @@
 import { describe, expect, it } from "vitest";
-import { createEmptySignal } from "../src/adapters/types.js";
+import { buildSyntheticDemoPayload } from "../src/reducer.js";
 import { renderBadgeSvg } from "../src/render/badge.js";
 import { renderPortfolioHtml } from "../src/render/html.js";
-import { computePortfolio } from "../src/scoring.js";
+import { formatTerminalSummary } from "../src/terminal.js";
 
-describe("renderers", () => {
-  it("renders valid self-contained HTML with valid JS and SVG badge", () => {
-    const claude = createEmptySignal("claude-code", "Claude Code", "CLI");
-    claude.detected = true;
-    claude.sessions = 12;
-    claude.harness.instructionFiles = 2;
-    claude.harness.instructionTypes = ["CLAUDE.md"];
-    claude.harness.mcpCategories = ["git"];
-    claude.harness.mcpCount = 1;
-    claude.activeDates["2026-12-29"] = 3;
+describe("rendering & honest provenance wording (P0-1, P2-3, P2-4)", () => {
+  it("never claims 'Local Scan Verified' in HTML, badge, or terminal", () => {
+    const demo = buildSyntheticDemoPayload();
+    const html = renderPortfolioHtml(demo, { lang: "en" });
+    const badge = renderBadgeSvg(demo);
+    const term = formatTerminalSummary(demo, 1200);
 
-    const payload = computePortfolio([claude], { window: "180d" });
-    const html = renderPortfolioHtml(payload, { lang: "en", displayName: "Test Dev", handle: "test-dev" });
-    const svg = renderBadgeSvg(payload);
+    expect(html).not.toMatch(/Local Scan Verified/i);
+    expect(html).toContain("Synthetic Demo");
+    expect(html).toContain('<dialog id="jsonDialog"');
+    expect(html).toContain('aria-pressed=');
+    expect(html).toContain('id="aifolio-data" type="application/json"');
+    expect(html).not.toContain("* 1.5");
 
-    expect(html).toContain("<!doctype html>");
-    expect(html).toContain("Inspect Anonymized JSON");
-    expect(html).toContain("aifolio");
-    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
-    expect(scriptMatch).not.toBeNull();
-    // Ensure embedded JS parses cleanly
-    expect(() => new Function(scriptMatch![1])).not.toThrow();
+    expect(badge).toContain("demo");
+    expect(badge).toMatch(/^<svg /);
 
-    expect(svg).toContain("<svg");
-    expect(svg).toContain(`${payload.overallScore}/100`);
-    expect(svg).toContain("</svg>");
+    expect(term).toContain("Self-reported local scan");
+    expect(term).not.toMatch(/Verified/i);
+  });
+
+  it("renders honest N/A composite for insufficient evidence", () => {
+    const sparse = { ...buildSyntheticDemoPayload(), overallScore: null, archetype: "insufficient_evidence" as const };
+    const badge = renderBadgeSvg(sparse);
+    const term = formatTerminalSummary(sparse, 500);
+    expect(badge).toContain("N/A");
+    expect(term).toContain("N/A");
   });
 });

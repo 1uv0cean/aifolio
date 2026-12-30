@@ -2,113 +2,92 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createEmptySignal } from "../src/adapters/types.js";
 import {
   authenticateViaDeviceFlow,
-  clearCredentials,
   loadCredentials,
+  normalizeEndpoint,
   publishPortfolio,
+  revokeAndClearCredentials,
+  saveCredentials,
 } from "../src/publish.js";
-import { computePortfolio } from "../src/scoring.js";
+import { buildSyntheticDemoPayload, buildSyntheticDemoSubmission } from "../src/reducer.js";
 
-const tempDirs: string[] = [];
-
-function makeHome(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aifolio-pub-"));
-  tempDirs.push(dir);
-  return dir;
+const dirs: string[] = [];
+function mkHome(): string {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "aifolio-pub-"));
+  dirs.push(d);
+  return d;
 }
-
 afterEach(() => {
-  while (tempDirs.length) {
-    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  }
+  for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-describe("publish client", () => {
-  it("completes device flow, persists token per endpoint, publishes, handles 401, and logs out", async () => {
-    const homeDir = makeHome();
-    let polls = 0;
-    let prompted = false;
+describe("publish security & consent controls (P1-12)", () => {
+  it("enforces HTTPS except loopback testing and rejects URLs with paths/creds", () => {
+    expect(normalizeEndpoint("https://hyerok.com/")).toBe("https://hyerok.com");
+    expect(normalizeEndpoint("http://127.0.0.1:8787")).toBe("http://127.0.0.1:8787");
+    expect(() => normalizeEndpoint("http://example.com")).toThrow(/HTTPS/i);
+    expect(() => normalizeEndpoint("https://user:pass@hyerok.com")).toThrow(/credentials/i);
+    expect(() => normalizeEndpoint("https://hyerok.com/subpath")).toThrow(/path/i);
+    expect(() => normalizeEndpoint("https://hyerok.com?a=1")).toThrow(/query/i);
+  });
 
-    const fakeFetch = (async (url: string | URL, init?: RequestInit) => {
-      const s = String(url);
-      if (s.includes("device-start")) {
-        return new Response(
-          JSON.stringify({
-            device_code: "dev-123",
-            user_code: "WXYZ-9999",
-            verification_uri: "https://github.com/login/device",
-            interval: 1,
-          }),
-          { status: 200 }
-        );
-      }
-      if (s.includes("device-poll")) {
-        polls += 1;
-        if (polls === 1) {
-          return new Response(JSON.stringify({ status: "pending", error: "authorization_pending" }), { status: 200 });
-        }
-        return new Response(
-          JSON.stringify({ status: "approved", token: "af_test_token", user: { handle: "devuser" } }),
-          { status: 200 }
-        );
-      }
-      if (s.includes("/api/aifolio-profile")) {
-        const auth = new Headers(init?.headers).get("authorization");
-        if (auth === "Bearer af_expired") {
-          return new Response(JSON.stringify({ error: "Authentication required" }), { status: 401 });
-        }
+  it("rejects untrusted verification_uri from device-start", async () => {
+    const mockFetch = async () =>
+      new Response(
+        JSON.stringify({
+          device_code: "dc",
+          user_code: "ABCD-1234",
+          verification_uri: "https://evil.example/phish",
+          interval: 1,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    await expect(
+      authenticateViaDeviceFlow({
+        endpoint: "https://hyerok.com",
+        fetchImpl: mockFetch as typeof fetch,
+        sleepImpl: async () => {},
+        maxAttempts: 1,
+      })
+    ).rejects.toThrow(/untrusted verification URI/i);
+  });
+
+  it("saves credentials atomically, publishes validated V2 payload, and revokes remotely on logout", async () => {
+    const home = mkHome();
+    saveCredentials({ endpoint: "https://hyerok.com", handle: "octocat", token: "af_test_token_1234567890" }, home);
+    expect(loadCredentials("https://hyerok.com", home)?.handle).toBe("octocat");
+    expect(loadCredentials("https://other.example", home)).toBeNull();
+
+    const sub = buildSyntheticDemoSubmission();
+    const payload = buildSyntheticDemoPayload();
+    const calls: string[] = [];
+
+    const pubRes = await publishPortfolio(sub, payload, {
+      endpoint: "https://hyerok.com",
+      token: "af_test_token_1234567890",
+      fetchImpl: (async (url: string | URL) => {
+        calls.push(String(url));
         return new Response(
           JSON.stringify({
             ok: true,
-            handle: "devuser",
-            url: "https://hyerok.com/aifolio/@devuser",
-            badgeUrl: "https://hyerok.com/aifolio/badge/devuser.svg",
-            ogUrl: "https://hyerok.com/aifolio/og/devuser.png",
-            updatedAt: "2026-12-30T03:00:00Z",
+            handle: "octocat",
+            url: "https://hyerok.com/aifolio/@octocat",
+            badgeUrl: "https://hyerok.com/aifolio/badge/octocat.svg",
+            ogUrl: "https://hyerok.com/aifolio/og/octocat.png",
           }),
-          { status: 200 }
+          { status: 200, headers: { "Content-Type": "application/json" } }
         );
-      }
-      throw new Error(`Unexpected URL: ${s}`);
-    }) as typeof fetch;
-
-    const creds = await authenticateViaDeviceFlow({
-      endpoint: "https://hyerok.com",
-      homeDir,
-      fetchImpl: fakeFetch,
-      sleepImpl: async () => {},
-      onPrompt: ({ userCode }) => {
-        prompted = userCode === "WXYZ-9999";
-      },
+      }) as typeof fetch,
     });
-    expect(prompted).toBe(true);
-    expect(creds.handle).toBe("devuser");
-    expect(loadCredentials("https://hyerok.com", homeDir)?.token).toBe("af_test_token");
-    expect(loadCredentials("https://other.example.com", homeDir)).toBeNull();
+    expect(pubRes.handle).toBe("octocat");
+    expect(calls[0]).toBe("https://hyerok.com/api/aifolio-profile");
 
-    const sig = createEmptySignal("claude-code", "Claude Code", "CLI");
-    sig.detected = true;
-    sig.sessions = 4;
-    const payload = computePortfolio([sig], { window: "180d" });
-
-    const res = await publishPortfolio(payload, {
-      endpoint: "https://hyerok.com",
-      token: creds.token,
-      fetchImpl: fakeFetch,
+    const logoutRes = await revokeAndClearCredentials("https://hyerok.com", {
+      homeDir: home,
+      fetchImpl: (async () => new Response("{}", { status: 200 })) as typeof fetch,
     });
-    expect(res.url).toBe("https://hyerok.com/aifolio/@devuser");
-
-    await expect(
-      publishPortfolio(payload, {
-        endpoint: "https://hyerok.com",
-        token: "af_expired",
-        fetchImpl: fakeFetch,
-      })
-    ).rejects.toThrow(/expired/i);
-
-    expect(clearCredentials(homeDir)).toBe(true);
-    expect(loadCredentials("https://hyerok.com", homeDir)).toBeNull();
+    expect(logoutRes).toEqual({ localRemoved: true, remoteRevoked: true });
+    expect(loadCredentials("https://hyerok.com", home)).toBeNull();
   });
 });

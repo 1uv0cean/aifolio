@@ -1,116 +1,141 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { createEmptySignal } from "../src/adapters/types.js";
-import { assertPrivacyClean } from "../src/privacy.js";
-import { computePortfolio } from "../src/scoring.js";
+import {
+  buildSyntheticDemoPayload,
+  buildSyntheticDemoSubmission,
+  largestRemainderPercents,
+  reduceSubmissionV2,
+} from "../src/reducer.js";
+import { ALL_TOOL_IDS, PayloadV2Schema, SubmissionV2Schema, type ToolId } from "../src/schema.js";
 
-describe("scoring engine", () => {
-  it("produces a valid, privacy-clean PayloadV1 with harness architect archetype", () => {
-    const claude = createEmptySignal("claude-code", "Claude Code", "CLI");
-    claude.detected = true;
-    claude.sessions = 40;
-    claude.modes = ["Agentic", "Plan", "MCP", "Subagent"];
-    claude.modelTiers = { frontier: 12, balanced: 18, fast: 10 };
-    claude.tokenUsage = {
-      available: true,
-      inputTokens: 20_000,
-      cacheReadTokens: 80_000,
-      cacheCreationTokens: 0,
-      outputTokens: 15_000,
+describe("V2 schema, reducer, demo consistency & golden vectors", () => {
+  it("conserves exact 100% totals with largest-remainder rounding (P1-10)", () => {
+    expect(largestRemainderPercents([0, 1, 1, 1, 3])).toEqual([0, 17, 17, 16, 50]);
+    expect(largestRemainderPercents([0, 1, 1, 1, 3]).reduce((a, b) => a + b, 0)).toBe(100);
+    expect(largestRemainderPercents([1, 1, 1]).reduce((a, b) => a + b, 0)).toBe(100);
+    expect(largestRemainderPercents([0, 0, 0])).toEqual([0, 0, 0]);
+  });
+
+  it("generates a mathematically self-consistent synthetic demo through the reducer (P0-1)", () => {
+    const sub = buildSyntheticDemoSubmission();
+    const payload = buildSyntheticDemoPayload();
+    expect(payload.provenance).toBe("synthetic_demo");
+    expect(payload.overallScore).not.toBeNull();
+    expect(payload.tools.reduce((a, t) => a + t.share, 0)).toBe(100);
+    const sp = payload.spectrum;
+    expect(sp.feature + sp.debug + sp.testVerify + sp.refactor + sp.designReview).toBe(100);
+
+    // Re-running reducer yields identical contentDigest
+    expect(reduceSubmissionV2(sub).contentDigest).toBe(payload.contentDigest);
+    expect(payload.eligibility.excludedMetadataTools).toEqual(["cursor"]);
+
+    // Verify metadata-only cursor contributes 0 behavioral observations
+    const withCursor = reduceSubmissionV2(sub);
+    const withoutCursor = reduceSubmissionV2(sub, { excludeTools: ["cursor"] });
+    expect(withCursor.axes.agentic).toEqual(withoutCursor.axes.agentic);
+    expect(withCursor.axes.efficiency).toEqual(withoutCursor.axes.efficiency);
+    expect(withCursor.axes.spectrum).toEqual(withoutCursor.axes.spectrum);
+  });
+
+  it("returns insufficient_evidence and overallScore=null when direct telemetry is sparse (P1-6)", () => {
+    const sub = buildSyntheticDemoSubmission();
+    // Keep only metadata_only cursor -> zero direct telemetry!
+    const metaOnly = {
+      ...sub,
+      tools: sub.tools.filter((t) => t.id === "cursor"),
     };
-    claude.agentic = {
-      tasks: 40,
-      totalToolCalls: 360,
-      planModeTasks: 18,
-      subagentTasks: 14,
-      editTasks: 30,
-      verifyAfterEditTasks: 24,
-      focusedSessions: 32,
-      totalSessionCountForFocus: 40,
-    };
-    claude.spectrum = { feature: 12, debug: 8, testVerify: 10, refactor: 5, designReview: 5 };
-    claude.harness = {
-      instructionFiles: 6,
-      instructionTypes: ["CLAUDE.md"],
-      customSkills: 5,
-      mcpCategories: ["git", "database", "browser", "docs"],
-      mcpCount: 5,
-      hooks: 3,
-      plugins: 2,
-    };
-    for (let i = 0; i < 30; i++) {
-      const d = new Date(Date.UTC(2026, 11, 1 + i)).toISOString().slice(0, 10);
-      claude.activeDates[d] = 2;
+    const p = reduceSubmissionV2(metaOnly);
+    expect(p.overallScore).toBeNull();
+    expect(p.archetype).toBe("insufficient_evidence");
+    expect(p.axes.agentic.score).toBeNull();
+    expect(p.axes.efficiency.score).toBeNull();
+    expect(p.axes.spectrum.score).toBeNull();
+    expect(p.axes.consistency.score).toBeNull();
+  });
+
+  it("guarantees exact subset parity across ALL 256 8-tool exclusion masks (P0-3)", () => {
+    const baseSub = buildSyntheticDemoSubmission();
+    for (let mask = 0; mask < 256; mask++) {
+      const excluded: ToolId[] = [];
+      ALL_TOOL_IDS.forEach((id, bit) => {
+        if ((mask & (1 << bit)) !== 0) excluded.push(id);
+      });
+      const reducedFromFull = reduceSubmissionV2(baseSub, { excludeTools: excluded });
+      const filteredTools = baseSub.tools.filter((t) => !excluded.includes(t.id));
+      if (filteredTools.length === 0) {
+        expect(reducedFromFull.totalSessions).toBe(0);
+        expect(reducedFromFull.overallScore).toBeNull();
+        continue;
+      }
+      const reducedFromSubset = reduceSubmissionV2({ ...baseSub, tools: filteredTools });
+      expect(reducedFromFull.contentDigest).toBe(reducedFromSubset.contentDigest);
+      expect(reducedFromFull).toEqual(reducedFromSubset);
+    }
+  });
+
+  it("rejects all R1 invalid submission variants (P0-2)", () => {
+    const valid = buildSyntheticDemoSubmission();
+    const clones = (): Record<string, unknown> => structuredClone(valid) as unknown as Record<string, unknown>;
+
+    const invalids: Array<[string, Record<string, unknown>]> = [
+      ["extra_root_key", { ...clones(), injected: true }],
+      ["bad_schema_version", { ...clones(), schemaVersion: 1 }],
+      ["bad_cli_version", { ...clones(), cliVersion: "not-semver" }],
+      ["impossible_date", { ...clones(), windowEnd: "2026-02-30" }],
+      ["bad_privacy_flag", { ...clones(), privacy: { ...valid.privacy, promptsIncluded: true } }],
+      ["duplicate_tool_id", { ...clones(), tools: [valid.tools[0], valid.tools[0]] }],
+      ["missing_harness", (() => { const c = clones(); delete (c.tools as Array<Record<string, unknown>>)[0].harness; return c; })()],
+      ["bad_mode_enum", (() => { const c = clones(); (c.tools as Array<Record<string, unknown>>)[0].modes = ["arbitrary"]; return c; })()],
+      ["email_in_tool", (() => { const c = clones(); (c.tools as Array<Record<string, unknown>>)[0].note = "a@b.com"; return c; })()],
+      ["metadata_tool_fabricated_calls", (() => {
+        const c = clones();
+        const cur = (c.tools as Array<Record<string, unknown>>).find((t) => t.id === "cursor")!;
+        (cur.observed as Record<string, unknown>).toolCalls = 10;
+        return c;
+      })()],
+      ["session_daily_mismatch", (() => {
+        const c = clones();
+        (c.tools as Array<Record<string, unknown>>)[0].sessions = 9999;
+        return c;
+      })()],
+      ["verify_exceeds_edits", (() => {
+        const c = clones();
+        const obs = (c.tools as Array<Record<string, unknown>>)[0].observed as Record<string, unknown>;
+        obs.verifyAttemptedAfterLastEditTasks = Number(obs.editTasks) + 5;
+        return c;
+      })()],
+      ["token_bucket_when_hidden", (() => {
+        const c = clones();
+        const obs = (c.tools as Array<Record<string, unknown>>)[0].observed as Record<string, unknown>;
+        obs.tokenVolumeBucket = "1M-10M";
+        return c;
+      })()],
+    ];
+
+    for (const [name, bad] of invalids) {
+      const parsed = SubmissionV2Schema.safeParse(bad);
+      expect(parsed.success, `variant '${name}' must be rejected`).toBe(false);
     }
 
-    const cursor = createEmptySignal("cursor", "Cursor", "IDE");
-    cursor.detected = true;
-    cursor.sessions = 10;
-    cursor.modes = ["Composer", "Rules"];
-    cursor.modelTiers = { frontier: 0, balanced: 10, fast: 0 };
-    cursor.activeDates["2026-12-28"] = 3;
-
-    const payload = computePortfolio([claude, cursor], {
-      window: "180d",
-      now: new Date("2026-12-30T12:00:00Z"),
-    });
-
-    expect(payload.overallScore).toBeGreaterThanOrEqual(75);
-    expect(payload.totalSessions).toBe(50);
-    expect(payload.detectedToolCount).toBe(2);
-    expect(payload.totalAdapters).toBe(8);
-    expect(payload.axes.efficiency.evidence.cacheHitPct).toBe(80);
-    expect(payload.axes.harness.score).toBe(96);
-    expect(payload.privacy.promptsIncluded).toBe(false);
-    expect(payload.privacy.costAndTokensHidden).toBe(true);
-    expect(payload.efficiency.totalTokensBucket).toBeUndefined();
-    expect(payload.activity.buckets.length).toBe(182);
-    expect(assertPrivacyClean(payload).ok).toBe(true);
-  });
-
-  it("handles zero detected tools cleanly without NaN or errors", () => {
-    const empty = createEmptySignal("claude-code", "Claude Code", "CLI");
-    const payload = computePortfolio([empty], { window: "90d" });
-    expect(payload.overallScore).toBe(0);
-    expect(payload.archetype).toBe("emerging_builder");
-    expect(payload.efficiency.cacheHitRatio).toBeNull();
-    expect(assertPrivacyClean(payload).ok).toBe(true);
-  });
-
-  it("includes coarse token bucket only when showCost is true", () => {
-    const claude = createEmptySignal("claude-code", "Claude Code", "CLI");
-    claude.detected = true;
-    claude.sessions = 5;
-    claude.tokenUsage = {
-      available: true,
-      inputTokens: 500_000,
-      cacheReadTokens: 1_500_000,
-      cacheCreationTokens: 0,
-      outputTokens: 200_000,
-    };
-    const payload = computePortfolio([claude], { window: "180d", showCost: true });
-    expect(payload.privacy.costAndTokensHidden).toBe(false);
-    expect(payload.efficiency.totalTokensBucket).toBe("2M+");
-  });
-
-  it("does not award full tier-mix bonus for tiny (<5%) fast-tier samples", () => {
-    const make = (fast: number) => {
-      const s = createEmptySignal("claude-code", "Claude Code", "CLI");
-      s.detected = true;
-      s.sessions = 20;
-      s.modelTiers = { frontier: 1000, balanced: 0, fast };
-      s.tokenUsage = {
-        available: true,
-        inputTokens: 20_000,
-        cacheReadTokens: 80_000,
-        cacheCreationTokens: 0,
-        outputTokens: 10_000,
-      };
-      s.agentic.focusedSessions = 10;
-      s.agentic.totalSessionCountForFocus = 20;
-      return computePortfolio([s], { window: "180d" });
-    };
-    const tinyMix = make(5); // 0.5% fast -> no full 24pt bonus
-    const realMix = make(100); // 9% fast -> earns 24pt bonus
-    expect(realMix.axes.efficiency.score).toBeGreaterThan(tinyMix.axes.efficiency.score);
+    // Also emit golden-vectors.json for Wave 2 parity tests in C:\Projects\hyerok
+    const demoPayload = buildSyntheticDemoPayload();
+    expect(PayloadV2Schema.safeParse(demoPayload).success).toBe(true);
+    const outPath = path.resolve(process.cwd(), "test", "golden-vectors.json");
+    fs.writeFileSync(
+      outPath,
+      JSON.stringify(
+        {
+          demoSubmission: valid,
+          demoPayload,
+          maskedWithoutCursor: reduceSubmissionV2(valid, { excludeTools: ["cursor"] }),
+          maskedWithoutClaude: reduceSubmissionV2(valid, { excludeTools: ["claude-code"] }),
+          invalidSubmissions: invalids.map(([name, data]) => ({ name, data })),
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
   });
 });

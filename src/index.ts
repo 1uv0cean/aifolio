@@ -1,18 +1,42 @@
-export { CLI_VERSION, SCHEMA_VERSION, PayloadV1Schema } from "./schema.js";
+export {
+  ALL_TOOL_IDS,
+  CLI_VERSION,
+  METHODOLOGY_VERSION,
+  PayloadV1Schema,
+  PayloadV2Schema,
+  SCHEMA_VERSION,
+  SubmissionV2Schema,
+  TOOL_CATALOG,
+  isValidCalendarDate,
+  isValidIsoTimestamp,
+} from "./schema.js";
 export type {
   ActivityBucket,
   ArchetypeId,
   AxisId,
-  AxisMetric,
+  Eligibility,
   Efficiency,
   GitCrossCheck,
   Harness,
+  InstructionType,
   LangOption,
   McpCategory,
+  ModelTierUnit,
   ModelTiers,
   PayloadV1,
+  PayloadV2,
+  Provenance,
+  ScanCoverage,
   Spectrum,
+  SpectrumCounts,
+  SubmissionV2,
+  TelemetryLevel,
+  TokenVolumeBucket,
   ToolId,
+  ToolMode,
+  ToolObserved,
+  ToolReasonCode,
+  ToolSubmission,
   ToolSummary,
   WindowOption,
 } from "./schema.js";
@@ -21,16 +45,27 @@ export {
   buildDefaultScanOptions,
   runAllAdapters,
   windowToCutoffMs,
+  windowToStartMs,
 } from "./adapters/index.js";
 export type { AdapterScanOptions, ToolAdapter, ToolScanSignal } from "./adapters/types.js";
 export {
   assertPrivacyClean,
+  bucketTokenVolume,
+  canonicalStringify,
   categorizeMcpServer,
   classifyModelTier,
   classifyShellCommand,
+  computeContentDigest,
   computeIntegrityHash,
 } from "./privacy.js";
-export { computePortfolio } from "./scoring.js";
+export {
+  buildSyntheticDemoPayload,
+  buildSyntheticDemoSubmission,
+  largestRemainderPercents,
+  reduceSubmissionV2,
+} from "./reducer.js";
+export { buildSubmissionFromSignals, computePortfolio } from "./scoring.js";
+export { clearScanCache, getScanCachePath, ScanCache } from "./scan-cache.js";
 export { collectGitCrossCheck } from "./git-signal.js";
 export {
   authenticateViaDeviceFlow,
@@ -39,6 +74,7 @@ export {
   loadCredentials,
   normalizeEndpoint,
   publishPortfolio,
+  revokeAndClearCredentials,
   saveCredentials,
 } from "./publish.js";
 export { renderBadgeSvg } from "./render/badge.js";
