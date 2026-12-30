@@ -8,6 +8,7 @@ export const MIN_DIRECT_SESSIONS_FOR_SCORE = 30;
 export const MIN_DIRECT_DAYS_FOR_SCORE = 7;
 export const MIN_AXIS_SAMPLES = 30;
 export const MIN_VERIFY_OUTCOME_COVERAGE = 0.8;
+export const MIN_SPECTRUM_CLASSIFIED_COVERAGE = 0.8;
 export const MAX_PAYLOAD_BYTES = 65_536;
 export const MAX_DAILY_ENTRIES = 366;
 
@@ -60,16 +61,16 @@ export type ToolId = z.infer<typeof ToolIdSchema>;
 
 export const TOOL_CATALOG: Record<
   ToolId,
-  { name: string; kind: "CLI" | "IDE" | "IDE/CLI"; directCapable: boolean }
+  { name: string; kind: "CLI" | "IDE" | "IDE/CLI"; directCapable: boolean; allowedModes: readonly ToolMode[] }
 > = {
-  "claude-code": { name: "Claude Code", kind: "CLI", directCapable: true },
-  codex: { name: "Codex CLI", kind: "CLI", directCapable: true },
-  cursor: { name: "Cursor", kind: "IDE", directCapable: false },
-  "gemini-cli": { name: "Gemini CLI", kind: "CLI", directCapable: true },
-  antigravity: { name: "Antigravity", kind: "IDE", directCapable: true },
-  opencode: { name: "OpenCode", kind: "CLI", directCapable: false },
-  copilot: { name: "GitHub Copilot", kind: "IDE/CLI", directCapable: false },
-  windsurf: { name: "Windsurf", kind: "IDE", directCapable: false },
+  "claude-code": { name: "Claude Code", kind: "CLI", directCapable: true, allowedModes: ["agentic", "plan", "mcp", "subagent"] },
+  codex: { name: "Codex CLI", kind: "CLI", directCapable: true, allowedModes: ["agentic", "plan", "mcp", "subagent", "patch", "multi_agent", "chat"] },
+  cursor: { name: "Cursor", kind: "IDE", directCapable: false, allowedModes: ["agentic", "composer", "rules", "chat", "mcp"] },
+  "gemini-cli": { name: "Gemini CLI", kind: "CLI", directCapable: true, allowedModes: ["search_cli", "tool_use", "mcp", "chat"] },
+  antigravity: { name: "Antigravity", kind: "IDE", directCapable: true, allowedModes: ["agentic", "plan", "subagent", "workflows", "tool_use", "mcp"] },
+  opencode: { name: "OpenCode", kind: "CLI", directCapable: false, allowedModes: ["agentic", "chat", "tool_use", "mcp"] },
+  copilot: { name: "GitHub Copilot", kind: "IDE/CLI", directCapable: false, allowedModes: ["agentic", "chat", "rules", "mcp"] },
+  windsurf: { name: "Windsurf", kind: "IDE", directCapable: false, allowedModes: ["cascade", "agentic", "rules", "mcp"] },
 };
 
 export const ALL_TOOL_IDS: readonly ToolId[] = [
@@ -286,6 +287,9 @@ export const ToolObservedSchema = z
     if (obs.toolCalls === 0 && spTotal > 0) {
       ctx.addIssue({ code: "custom", message: "spectrumCounts requires toolCalls > 0" });
     }
+    if (spTotal > obs.toolCalls) {
+      ctx.addIssue({ code: "custom", message: "spectrumCounts total cannot exceed toolCalls" });
+    }
     if (obs.planModeTasks > obs.tasks) {
       ctx.addIssue({ code: "custom", message: "planModeTasks exceeds tasks" });
     }
@@ -356,11 +360,19 @@ export const ToolSubmissionSchema = z
       if (!tool.detected) {
         ctx.addIssue({ code: "custom", message: "direct tool must have detected=true" });
       }
+      if (tool.reasonCode !== "ok" && tool.reasonCode !== "partial_scan") {
+        ctx.addIssue({ code: "custom", message: "direct tool reasonCode must be ok or partial_scan" });
+      }
       if (tool.sessions <= 0 || dailySum !== tool.sessions) {
         ctx.addIssue({ code: "custom", message: "direct tool sessions must be >0 and equal sum(dailySessions)" });
       }
       if (tool.observed.tasks > tool.sessions) {
         ctx.addIssue({ code: "custom", message: "observed.tasks cannot exceed sessions" });
+      }
+      const mt = tool.modelTiers;
+      const mtSum = mt.frontier + mt.balanced + mt.fast + mt.unknown;
+      if ((mtSum === 0) !== (mt.unit === "none")) {
+        ctx.addIssue({ code: "custom", message: "modelTiers unit='none' iff all tier counts are 0" });
       }
     } else {
       const mt = tool.modelTiers;
@@ -406,6 +418,12 @@ export const ToolSubmissionSchema = z
 
     if (new Set(tool.modes).size !== tool.modes.length) {
       ctx.addIssue({ code: "custom", message: "modes must be unique" });
+    }
+    for (const m of tool.modes) {
+      if (!cap.allowedModes.includes(m)) {
+        ctx.addIssue({ code: "custom", message: `mode '${m}' is not supported for ${tool.id}` });
+        break;
+      }
     }
     if (new Set(tool.harness.instructionTypes).size !== tool.harness.instructionTypes.length) {
       ctx.addIssue({ code: "custom", message: "instructionTypes must be unique" });
@@ -473,6 +491,9 @@ export const SubmissionV2Schema = z
       ctx.addIssue({ code: "custom", message: "windowStart must be <= windowEnd" });
       return;
     }
+    if (sub.generatedAt.slice(0, 10) < sub.windowEnd) {
+      ctx.addIssue({ code: "custom", message: "generatedAt cannot predate windowEnd" });
+    }
     const spanDays = Math.round(
       (Date.parse(`${sub.windowEnd}T00:00:00Z`) - Date.parse(`${sub.windowStart}T00:00:00Z`)) / 86_400_000
     );
@@ -483,8 +504,8 @@ export const SubmissionV2Schema = z
         code: "custom",
         message: `window ${sub.window} requires exact ${expectedSpan + 1}-day span`,
       });
-    } else if (sub.window === "all" && spanDays > 366) {
-      ctx.addIssue({ code: "custom", message: "all window span cannot exceed 366 days" });
+    } else if (sub.window === "all" && spanDays + 1 > 366) {
+      ctx.addIssue({ code: "custom", message: "all window span cannot exceed 366 inclusive days" });
     }
 
     const seen = new Set<string>();

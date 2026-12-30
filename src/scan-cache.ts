@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 4;
 const CACHE_TTL_MS = 7 * 86_400_000;
 const MAX_CACHE_ENTRIES = 5_000;
 const MAX_READ_BYTES = 16 * 1024 * 1024;
@@ -14,6 +14,8 @@ export interface CachedFileEntry<T = unknown> {
   w: string;
   size: number;
   mtimeMs: number;
+  fp: string;
+  earliestFutureTsMs: number | null;
   expiresAt: number;
   data: T;
 }
@@ -24,7 +26,7 @@ interface CacheFileShape {
 }
 
 export function getScanCachePath(homeDir = os.homedir()): string {
-  return path.join(homeDir, ".aifolio", "scan-cache-v3.json");
+  return path.join(homeDir, ".aifolio", "scan-cache-v4.json");
 }
 
 export function hashFileKey(
@@ -65,6 +67,13 @@ function isValidEntryShape(v: unknown): v is CachedFileEntry {
   if (typeof e.w !== "string" || e.w.length > 64) return false;
   if (typeof e.size !== "number" || !Number.isFinite(e.size) || e.size < 0) return false;
   if (typeof e.mtimeMs !== "number" || !Number.isFinite(e.mtimeMs) || e.mtimeMs < 0) return false;
+  if (typeof e.fp !== "string" || e.fp.length > 32) return false;
+  if (
+    e.earliestFutureTsMs !== null &&
+    (typeof e.earliestFutureTsMs !== "number" || !Number.isFinite(e.earliestFutureTsMs))
+  ) {
+    return false;
+  }
   if (typeof e.expiresAt !== "number" || !Number.isFinite(e.expiresAt)) return false;
   if (!e.data || typeof e.data !== "object" || Array.isArray(e.data)) return false;
   const d = e.data as Record<string, unknown>;
@@ -117,8 +126,9 @@ export class ScanCache {
     adapterId: string,
     parserVersion: number,
     filePath: string,
-    stat: { size: number; mtimeMs: number },
-    windowKey = ""
+    stat: { size: number; mtimeMs: number; fp?: string },
+    windowKey = "",
+    nowMs = Date.now()
   ): T | null {
     if (!this.enabled) return null;
     const key = hashFileKey(adapterId, parserVersion, filePath, windowKey);
@@ -128,8 +138,14 @@ export class ScanCache {
       hit.v !== CACHE_VERSION ||
       hit.w !== windowKey ||
       hit.size !== stat.size ||
-      hit.mtimeMs !== stat.mtimeMs
+      hit.mtimeMs !== stat.mtimeMs ||
+      hit.fp !== (stat.fp ?? "")
     ) {
+      return null;
+    }
+    if (typeof hit.earliestFutureTsMs === "number" && hit.earliestFutureTsMs <= nowMs) {
+      this.entries.delete(key);
+      this.dirty = true;
       return null;
     }
     if (hit.expiresAt < Date.now()) {
@@ -146,9 +162,10 @@ export class ScanCache {
     adapterId: string,
     parserVersion: number,
     filePath: string,
-    stat: { size: number; mtimeMs: number },
+    stat: { size: number; mtimeMs: number; fp?: string },
     data: T,
-    windowKey = ""
+    windowKey = "",
+    earliestFutureTsMs: number | null = null
   ): void {
     if (!this.enabled) return;
     if (!data || typeof data !== "object" || Array.isArray(data)) return;
@@ -160,6 +177,11 @@ export class ScanCache {
       w: windowKey,
       size: stat.size,
       mtimeMs: stat.mtimeMs,
+      fp: stat.fp ?? "",
+      earliestFutureTsMs:
+        typeof earliestFutureTsMs === "number" && Number.isFinite(earliestFutureTsMs)
+          ? earliestFutureTsMs
+          : null,
       expiresAt: Date.now() + CACHE_TTL_MS,
       data,
     });

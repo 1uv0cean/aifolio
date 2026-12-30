@@ -4,8 +4,9 @@ import { categorizeMcpServer, classifyModelTier, classifyShellCommand } from "..
 import {
   addMcpCategory,
   addUnique,
+  classifyTimestamp,
   createEmptySignal,
-  getTimestampMs,
+  fingerprintFileHeadTail,
   isNonEmptyRegularFile,
   makeWindowKey,
   runWithConcurrency,
@@ -17,7 +18,7 @@ import {
   type ToolScanSignal,
 } from "./types.js";
 
-const PARSER_VERSION = 3;
+const PARSER_VERSION = 4;
 
 const BYTE_MATCHERS = [
   Buffer.from("session_meta"),
@@ -71,6 +72,7 @@ interface CodexCachedFile {
   oversizedLines: number;
   parseErrors: number;
   undatedRecords: number;
+  earliestFutureTsMs: number | null;
   readFailed: boolean;
 }
 
@@ -78,15 +80,41 @@ function parseTomlMcpServers(tomlPath: string, signal: ToolScanSignal, seen: Set
   try {
     if (!isNonEmptyRegularFile(tomlPath)) return;
     const content = fs.readFileSync(tomlPath, "utf8");
-    const re = /^\s*\[mcp_servers\.([^\].\s"]+|"[^"]+")/gm;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(content)) !== null) {
-      const name = m[1].replace(/^"|"$/g, "");
-      if (seen.has(name)) continue;
-      seen.add(name);
+    const lines = content.split(/\r?\n/);
+    let curName: string | null = null;
+    let curHasEndpoint = false;
+    let curDisabled = false;
+
+    const flush = () => {
+      if (!curName || curDisabled || !curHasEndpoint || seen.has(curName)) return;
+      seen.add(curName);
       signal.harness.mcpRegistrations += 1;
-      addMcpCategory(signal.harness.mcpCategories, categorizeMcpServer(name));
+      addMcpCategory(signal.harness.mcpCategories, categorizeMcpServer(curName));
+    };
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      const hdr = trimmed.match(/^\[mcp_servers\.([^\].\s"]+|"[^"]+")\]\s*(?:#.*)?$/);
+      if (hdr) {
+        flush();
+        curName = hdr[1].replace(/^"|"$/g, "");
+        curHasEndpoint = false;
+        curDisabled = false;
+        continue;
+      }
+      if (/^\[/.test(trimmed)) {
+        flush();
+        curName = null;
+        continue;
+      }
+      if (!curName || trimmed.startsWith("#")) continue;
+      if (/^enabled\s*=\s*false\b/i.test(trimmed)) {
+        curDisabled = true;
+      } else if (/^(?:command|url)\s*=\s*["'][^"']+["']/.test(trimmed)) {
+        curHasEndpoint = true;
+      }
     }
+    flush();
   } catch {
     // Ignore unreadable config.toml.
   }
@@ -139,7 +167,15 @@ export const codexAdapter: ToolAdapter = {
     const perFileResults: CodexCachedFile[] = [];
 
     await runWithConcurrency(jsonlFiles, opts.ioConcurrency ?? 6, async (entry) => {
-      const cached = opts.cache?.get<CodexCachedFile>(this.id, PARSER_VERSION, entry.path, entry, windowKey);
+      const fp = opts.cache ? ((await fingerprintFileHeadTail(entry.path, entry.size)) ?? "") : "";
+      const cached = opts.cache?.get<CodexCachedFile>(
+        this.id,
+        PARSER_VERSION,
+        entry.path,
+        { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+        windowKey,
+        opts.nowMs
+      );
       if (cached) {
         perFileResults.push(cached);
         return;
@@ -175,6 +211,7 @@ export const codexAdapter: ToolAdapter = {
         oversizedLines: 0,
         parseErrors: 0,
         undatedRecords: 0,
+        earliestFutureTsMs: null,
         readFailed: false,
       };
 
@@ -185,30 +222,41 @@ export const codexAdapter: ToolAdapter = {
           const payload = (rec.payload && typeof rec.payload === "object"
             ? rec.payload
             : {}) as Record<string, unknown>;
-          const tsMs = getTimestampMs(rec.timestamp, opts.nowMs);
+          const tc = classifyTimestamp(rec.timestamp, opts.nowMs);
+
+          if (tc.kind === "future") {
+            if (tc.rawMs !== null && (fileData.earliestFutureTsMs === null || tc.rawMs < fileData.earliestFutureTsMs)) {
+              fileData.earliestFutureTsMs = tc.rawMs;
+            }
+            return;
+          }
 
           if (type === "session_meta") {
             // Metadata model is stored only as fallback — never added into turn_context tier counts!
-            if (typeof payload.model === "string") {
+            if (tc.kind === "ok" && typeof payload.model === "string") {
               fileData.sessionMetaTier = classifyModelTier(payload.model);
             }
             return;
           }
 
-          if (tsMs === null) {
+          if (tc.ms === null) {
             fileData.undatedRecords += 1;
             return;
           }
+          const tsMs = tc.ms;
 
-          // Update cumulative token baseline from pre-window records without counting them!
+          // Update cumulative token baseline from pre-window records without counting them (explicit finite 0 resets!).
           if (tsMs < opts.cutoffMs) {
             if (type === "event_msg" && payload.type === "token_count" && payload.info && typeof payload.info === "object") {
               const info = payload.info as Record<string, unknown>;
               if (info.total_token_usage && typeof info.total_token_usage === "object") {
                 const tu = info.total_token_usage as Record<string, unknown>;
-                prevTotalInput = Number(tu.input_tokens) || prevTotalInput;
-                prevTotalCached = Number(tu.cached_input_tokens) || prevTotalCached;
-                prevTotalOutput = Number(tu.output_tokens) || prevTotalOutput;
+                const nIn = Number(tu.input_tokens);
+                const nCa = Number(tu.cached_input_tokens);
+                const nOut = Number(tu.output_tokens);
+                if (tu.input_tokens !== undefined && Number.isFinite(nIn) && nIn >= 0) prevTotalInput = nIn;
+                if (tu.cached_input_tokens !== undefined && Number.isFinite(nCa) && nCa >= 0) prevTotalCached = nCa;
+                if (tu.output_tokens !== undefined && Number.isFinite(nOut) && nOut >= 0) prevTotalOutput = nOut;
               }
             }
             return;
@@ -290,10 +338,10 @@ export const codexAdapter: ToolAdapter = {
               const callId = typeof payload.call_id === "string" ? payload.call_id : "";
               if (callId && verifyCalls.has(callId)) {
                 const outStr = typeof payload.output === "string" ? payload.output : "";
-                if (/(?:process\s+exited\s+with\s+code\s+|exit(?:ed|_code)?["']?\s*[:=]\s*)0\b/i.test(outStr)) {
+                if (/(?:^|\r?\n)\s*(?:process\s+exited\s+with\s+code\s+|exit(?:ed|_code)?["']?\s*[:=]\s*)0\b/im.test(outStr)) {
                   verifyCalls.set(callId, "passed");
                 } else if (
-                  /(?:process\s+exited\s+with\s+code\s+|exit(?:ed|_code)?["']?\s*[:=]\s*)[1-9]\d*\b/i.test(outStr)
+                  /(?:^|\r?\n)\s*(?:process\s+exited\s+with\s+code\s+|exit(?:ed|_code)?["']?\s*[:=]\s*)[1-9]\d*\b/im.test(outStr)
                 ) {
                   verifyCalls.set(callId, "failed");
                 }
@@ -310,13 +358,13 @@ export const codexAdapter: ToolAdapter = {
               fileData.hasActivity = true;
               dates.add(iso);
               fileData.toolCalls += 1;
-              fileData.sawPatchOrTool = true;
               const name = typeof payload.name === "string" ? payload.name.toLowerCase() : "";
               if (/^(?:spawn_agent|invoke_subagent|subagent)$/.test(name)) {
                 fileData.usedSubagent = true;
                 fileData.spectrum.designReview += 1;
               } else if (EXACT_EDIT_TOOLS.has(name)) {
                 fileData.usedEdit = true;
+                fileData.sawPatchOrTool = true;
                 fileData.verifyAttemptedAfterLastEdit = false;
                 fileData.verifyPassedAfterLastEdit = false;
                 fileData.verifyUnknownAfterLastEdit = false;
@@ -379,10 +427,18 @@ export const codexAdapter: ToolAdapter = {
       fileData.parseErrors = stats.parseErrors;
       fileData.readFailed = stats.readFailed;
 
-      if (!fileData.readFailed) {
+      if (!fileData.readFailed && fp) {
         const after = statRegularFile(entry.path);
         if (after && after.size === entry.size && after.mtimeMs === entry.mtimeMs) {
-          opts.cache?.set(this.id, PARSER_VERSION, entry.path, entry, fileData, windowKey);
+          opts.cache?.set(
+            this.id,
+            PARSER_VERSION,
+            entry.path,
+            { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+            fileData,
+            windowKey,
+            fileData.earliestFutureTsMs
+          );
         }
       }
       perFileResults.push(fileData);
@@ -399,6 +455,7 @@ export const codexAdapter: ToolAdapter = {
     for (const f of perFileResults) {
       signal.coverage.skippedOversizedLines += f.oversizedLines;
       signal.coverage.undatedRecords += f.undatedRecords;
+      signal.coverage.skippedUnreadable += f.parseErrors;
       if (f.readFailed) signal.coverage.skippedUnreadable += 1;
       if (!f.hasActivity) continue;
       const sessionDate = f.activeDates.find((d) => d >= cutoffIso && d <= endIso) ?? null;

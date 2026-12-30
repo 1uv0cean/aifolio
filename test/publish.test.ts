@@ -102,6 +102,22 @@ describe("publish security & consent controls (P1-12)", () => {
     expect(loadCredentials("https://hyerok.com", home)).toBeNull();
   });
 
+  it("rejects non-JSON HTML responses (e.g. security checkpoint) with a safe error (P1-12)", async () => {
+    const htmlFetch = async () =>
+      new Response("<!DOCTYPE html><title>Security Checkpoint</title>", {
+        status: 429,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    await expect(
+      authenticateViaDeviceFlow({
+        endpoint: "https://hyerok.com",
+        fetchImpl: htmlFetch as typeof fetch,
+        sleepImpl: async () => {},
+        maxAttempts: 1,
+      })
+    ).rejects.toThrow(/non-JSON response/i);
+  });
+
   it("refuses non-interactive --publish without --yes before touching network", () => {
     const cliPath = path.resolve(process.cwd(), "dist", "cli.js");
     if (!fs.existsSync(cliPath)) return;

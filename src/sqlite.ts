@@ -250,6 +250,8 @@ export async function openReadOnlySqlite(
       nativeSupported = true;
       let db: NodeSqliteDatabase | null = null;
       let tempCleanup: (() => void) | null = null;
+      // Enforce 100 MiB size bound before BOTH live open and fallback copy!
+      if (lst.size > MAX_DB_BYTES) return { db: null, status: "locked" };
       try {
         db = new mod.DatabaseSync(dbPath, { open: true, readOnly: true });
         try {
@@ -258,9 +260,8 @@ export async function openReadOnlySqlite(
           // Ignore pragma rejection on read-only handles.
         }
       } catch {
-        // Fail closed on oversized DB copies or ambiguous WAL state!
-        if (lst.size > MAX_DB_BYTES) return { db: null, status: "locked" };
-        if (inspectWalState(dbPath) === "unknown") return { db: null, status: "unsupported_wal" };
+        // Refuse raw file copy if WAL is present or indeterminate (prevents inconsistent snapshot)!
+        if (inspectWalState(dbPath) !== "none") return { db: null, status: "unsupported_wal" };
         const temp = copyToPrivateTemp(dbPath, opts.homeDir);
         if (!temp) return { db: null, status: "locked" };
         tempCleanup = temp.cleanup;

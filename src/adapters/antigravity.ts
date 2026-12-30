@@ -4,9 +4,10 @@ import { categorizeMcpServer, classifyModelTier, classifyShellCommand } from "..
 import {
   addMcpCategory,
   addUnique,
+  classifyTimestamp,
   countNonEmptyEntries,
   createEmptySignal,
-  getTimestampMs,
+  fingerprintFileHeadTail,
   makeWindowKey,
   readJsonSafe,
   runWithConcurrency,
@@ -18,7 +19,7 @@ import {
   type ToolScanSignal,
 } from "./types.js";
 
-const PARSER_VERSION = 3;
+const PARSER_VERSION = 4;
 const MAX_DIRECT_CANDIDATES = 1000;
 const MAX_DIRECT_VISITED = 4000;
 
@@ -52,7 +53,9 @@ interface AgyCachedFile {
     unclassified: number;
   };
   oversizedLines: number;
+  parseErrors: number;
   undatedRecords: number;
+  earliestFutureTsMs: number | null;
   readFailed: boolean;
 }
 
@@ -75,9 +78,16 @@ export const antigravityAdapter: ToolAdapter = {
     const seenMcp = new Set<string>();
 
     const mcpCfg = readJsonSafe<Record<string, unknown>>(path.join(agyDir, "mcp_config.json"));
-    if (mcpCfg?.mcpServers && typeof mcpCfg.mcpServers === "object") {
-      for (const name of Object.keys(mcpCfg.mcpServers as Record<string, unknown>)) {
+    if (mcpCfg?.mcpServers && typeof mcpCfg.mcpServers === "object" && !Array.isArray(mcpCfg.mcpServers)) {
+      for (const [name, cfg] of Object.entries(mcpCfg.mcpServers as Record<string, unknown>)) {
         if (seenMcp.has(name)) continue;
+        if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) continue;
+        const rec = cfg as Record<string, unknown>;
+        if (rec.disabled === true || rec.enabled === false) continue;
+        const hasEndpoint =
+          (typeof rec.command === "string" && rec.command.trim().length > 0) ||
+          (typeof rec.url === "string" && rec.url.trim().length > 0);
+        if (!hasEndpoint) continue;
         seenMcp.add(name);
         signal.harness.mcpRegistrations += 1;
         addMcpCategory(signal.harness.mcpCategories, categorizeMcpServer(name));
@@ -187,7 +197,15 @@ export const antigravityAdapter: ToolAdapter = {
     const perFileResults: AgyCachedFile[] = [];
 
     await runWithConcurrency(allFiles, opts.ioConcurrency ?? 6, async (entry) => {
-      const cached = opts.cache?.get<AgyCachedFile>(this.id, PARSER_VERSION, entry.path, entry, windowKey);
+      const fp = opts.cache ? ((await fingerprintFileHeadTail(entry.path, entry.size)) ?? "") : "";
+      const cached = opts.cache?.get<AgyCachedFile>(
+        this.id,
+        PARSER_VERSION,
+        entry.path,
+        { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+        windowKey,
+        opts.nowMs
+      );
       if (cached) {
         perFileResults.push(cached);
         return;
@@ -212,7 +230,9 @@ export const antigravityAdapter: ToolAdapter = {
         tiers: { frontier: 0, balanced: 0, fast: 0, unknown: 0 },
         spectrum: { feature: 0, debug: 0, testVerify: 0, refactor: 0, designReview: 0, unclassified: 0 },
         oversizedLines: 0,
+        parseErrors: 0,
         undatedRecords: 0,
+        earliestFutureTsMs: null,
         readFailed: false,
       };
 
@@ -220,11 +240,18 @@ export const antigravityAdapter: ToolAdapter = {
         entry.path,
         (rec) => {
           lineSeq += 1;
-          const tsMs = getTimestampMs(rec.created_at ?? rec.timestamp, opts.nowMs);
-          if (tsMs === null) {
+          const tc = classifyTimestamp(rec.created_at ?? rec.timestamp, opts.nowMs);
+          if (tc.kind === "future") {
+            if (tc.rawMs !== null && (fileData.earliestFutureTsMs === null || tc.rawMs < fileData.earliestFutureTsMs)) {
+              fileData.earliestFutureTsMs = tc.rawMs;
+            }
+            return;
+          }
+          if (tc.ms === null) {
             fileData.undatedRecords += 1;
             return;
           }
+          const tsMs = tc.ms;
           if (tsMs < opts.cutoffMs || tsMs > opts.nowMs) return;
 
           dates.add(new Date(tsMs).toISOString().slice(0, 10));
@@ -316,12 +343,21 @@ export const antigravityAdapter: ToolAdapter = {
 
       fileData.activeDates = [...dates].sort();
       fileData.oversizedLines = stats.oversizedLines;
+      fileData.parseErrors = stats.parseErrors;
       fileData.readFailed = stats.readFailed;
 
-      if (!fileData.readFailed) {
+      if (!fileData.readFailed && fp) {
         const after = statRegularFile(entry.path);
         if (after && after.size === entry.size && after.mtimeMs === entry.mtimeMs) {
-          opts.cache?.set(this.id, PARSER_VERSION, entry.path, entry, fileData, windowKey);
+          opts.cache?.set(
+            this.id,
+            PARSER_VERSION,
+            entry.path,
+            { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+            fileData,
+            windowKey,
+            fileData.earliestFutureTsMs
+          );
         }
       }
       perFileResults.push(fileData);
@@ -336,6 +372,7 @@ export const antigravityAdapter: ToolAdapter = {
     for (const f of perFileResults) {
       signal.coverage.skippedOversizedLines += f.oversizedLines;
       signal.coverage.undatedRecords += f.undatedRecords;
+      signal.coverage.skippedUnreadable += f.parseErrors;
       if (f.readFailed) signal.coverage.skippedUnreadable += 1;
       if (!f.hasActivity) continue;
       const sessionDate = f.activeDates.find((d) => d >= cutoffIso && d <= endIso) ?? null;

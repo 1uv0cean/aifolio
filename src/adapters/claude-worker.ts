@@ -1,7 +1,7 @@
 import path from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
 import { categorizeMcpServer, classifyModelTier, classifyShellCommand } from "../privacy.js";
-import { getTimestampMs, streamJsonlBytes } from "./types.js";
+import { classifyTimestamp, streamJsonlBytes } from "./types.js";
 
 export interface ClaudeCachedFile {
   isSubagent: boolean;
@@ -34,14 +34,16 @@ export interface ClaudeCachedFile {
   oversizedLines: number;
   parseErrors: number;
   undatedRecords: number;
+  earliestFutureTsMs: number | null;
   readFailed: boolean;
 }
 
-// Spacing-tolerant, zero-false-negative byte pre-filter buffers.
+// Spacing-tolerant byte pre-filter buffers; any `\u` escape falls through to JSON.parse (zero false negatives).
 const Q_TYPE = Buffer.from('"type"');
 const Q_ASSISTANT = Buffer.from('"assistant"');
 const B_TOOL_RESULT = Buffer.from("tool_result");
 const B_PERMISSION_MODE = Buffer.from("permissionMode");
+const B_ESCAPED_U = Buffer.from("\\u");
 
 function isJsonWs(b: number): boolean {
   return b === 0x20 || b === 0x09 || b === 0x0d || b === 0x0a;
@@ -106,6 +108,7 @@ export async function parseClaudeFile(
     oversizedLines: 0,
     parseErrors: 0,
     undatedRecords: 0,
+    earliestFutureTsMs: null,
     readFailed: false,
   };
   const fileMcpNames = new Set<string>();
@@ -114,14 +117,21 @@ export async function parseClaudeFile(
     filePath,
     (rec) => {
       const recType = typeof rec.type === "string" ? rec.type : "";
-      const tsMs = getTimestampMs(rec.timestamp, nowMs);
+      const tc = classifyTimestamp(rec.timestamp, nowMs);
 
-      if (tsMs === null) {
+      if (tc.kind === "future") {
+        if (tc.rawMs !== null && (fileData.earliestFutureTsMs === null || tc.rawMs < fileData.earliestFutureTsMs)) {
+          fileData.earliestFutureTsMs = tc.rawMs;
+        }
+        return;
+      }
+      if (tc.ms === null) {
         if (recType === "assistant") {
           fileData.undatedRecords += 1;
         }
         return;
       }
+      const tsMs = tc.ms;
       // Strict event-time boundary: never credit out-of-window events!
       if (tsMs < cutoffMs || tsMs > nowMs) {
         return;
@@ -261,6 +271,8 @@ export async function parseClaudeFile(
     },
     {
       byteFilter: (lineBuf) => {
+        // Any Unicode escape sequence falls through to JSON.parse so escaped keys/values/IDs are never skipped!
+        if (lineBuf.indexOf(B_ESCAPED_U) !== -1) return true;
         if (hasJsonStringField(lineBuf, Q_TYPE, Q_ASSISTANT)) return true;
         if (lineBuf.indexOf(B_PERMISSION_MODE) !== -1) return true;
         if (verifyIdBufs.size > 0 && lineBuf.indexOf(B_TOOL_RESULT) !== -1) {

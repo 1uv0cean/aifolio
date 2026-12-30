@@ -77,7 +77,7 @@ function winSystemExe(name: string): string {
   return path.join(process.env.SystemRoot || "C:\\Windows", "System32", name);
 }
 
-function getCurrentWindowsSid(): { sid: string; accountName: string } {
+function getCurrentWindowsSid(): { sid: string } {
   const raw = execFileSync(winSystemExe("whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
     encoding: "utf8",
     timeout: 3000,
@@ -87,33 +87,63 @@ function getCurrentWindowsSid(): { sid: string; accountName: string } {
   if (!sidMatch) {
     throw new Error("Unable to determine current Windows user SID for credential ACL hardening.");
   }
-  const firstCol = raw.split(",")[0]?.replace(/^"|"$/g, "") || "";
-  const accountLeaf = firstCol.includes("\\") ? firstCol.split("\\").pop() || firstCol : firstCol;
-  return { sid: sidMatch[0], accountName: accountLeaf.toLowerCase() };
+  return { sid: sidMatch[0] };
 }
 
 function applyAndVerifyWindowsAcl(targetPath: string): void {
-  const { sid, accountName } = getCurrentWindowsSid();
+  const { sid } = getCurrentWindowsSid();
   const icacls = winSystemExe("icacls.exe");
   execFileSync(icacls, [targetPath, "/inheritance:r", "/grant:r", `*${sid}:(R,W)`], {
     stdio: "ignore",
     timeout: 3000,
   });
-  const checkOut = execFileSync(icacls, [targetPath], {
-    encoding: "utf8",
-    timeout: 3000,
-    stdio: ["ignore", "pipe", "ignore"],
-  });
-  const lower = checkOut.toLowerCase();
-  const forbiddenPrincipals = ["everyone", "builtin\\users", "authenticated users"];
-  for (const principal of forbiddenPrincipals) {
-    if (lower.includes(principal)) {
-      throw new Error(`Credential file ACL verification failed (unexpected principal: ${principal}).`);
+  // Verify effective DACL strictly by SID via locale-independent SDDL export!
+  const sddlPath = path.join(
+    path.dirname(targetPath),
+    `.acl-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`
+  );
+  try {
+    execFileSync(icacls, [targetPath, "/save", sddlPath], {
+      stdio: "ignore",
+      timeout: 3000,
+    });
+    const rawBuf = fs.readFileSync(sddlPath);
+    const sddlText =
+      rawBuf.length >= 2 && rawBuf[0] === 0xff && rawBuf[1] === 0xfe
+        ? rawBuf.subarray(2).toString("utf16le")
+        : rawBuf.toString("utf16le");
+    const dMatch = sddlText.match(/D:([A-Z]*)\(([^)]+(?:\)\([^)]+)*)\)/);
+    if (!dMatch || !dMatch[1].includes("P")) {
+      throw new Error("Credential file ACL verification failed (DACL is not protected).");
+    }
+    const aces = dMatch[2].split(")(");
+    if (aces.length === 0) {
+      throw new Error("Credential file ACL verification failed (empty DACL).");
+    }
+    for (const ace of aces) {
+      const parts = ace.split(";");
+      const trustee = (parts[5] || "").trim();
+      if (trustee !== sid) {
+        throw new Error("Credential file ACL verification failed (unexpected ACE principal).");
+      }
+    }
+  } finally {
+    try {
+      fs.rmSync(sddlPath, { force: true });
+    } catch {
+      // Ignore temp SDDL cleanup error.
     }
   }
-  if (!lower.includes(sid.toLowerCase()) && (!accountName || !lower.includes(accountName))) {
-    throw new Error("Credential file ACL verification failed (owner principal not confirmed).");
+}
+
+async function readJsonResponse<T>(resp: Response): Promise<T> {
+  const ctype = (resp.headers.get("content-type") || "").toLowerCase();
+  if (!ctype.includes("application/json")) {
+    throw new Error(
+      "Server returned a non-JSON response (service unavailable or interactive security checkpoint). Please retry later."
+    );
   }
+  return (await resp.json()) as T;
 }
 
 function ensurePrivateDir(dirPath: string): void {
@@ -158,19 +188,23 @@ export function saveCredentials(creds: StoredCredentials, homeDir = os.homedir()
   ensurePrivateDir(dir);
 
   const tmpPath = path.join(dir, `.credentials-${process.pid}-${Date.now()}.tmp`);
+  let renamed = false;
   try {
-    fs.writeFileSync(
-      tmpPath,
-      JSON.stringify({ endpoint: normalized, handle: creds.handle, token: creds.token }, null, 2),
-      { encoding: "utf8", mode: 0o600, flag: "wx" }
-    );
-    // Harden and verify owner-only ACL on temp file BEFORE atomic rename into place!
+    // 1) Create empty temp file, harden & verify owner-only ACL BEFORE writing any secret bytes!
+    fs.writeFileSync(tmpPath, "", { encoding: "utf8", mode: 0o600, flag: "wx" });
     if (process.platform === "win32") {
       applyAndVerifyWindowsAcl(tmpPath);
     } else {
       fs.chmodSync(tmpPath, 0o600);
     }
+    // 2) Write secret bytes only after owner-only permissions are confirmed.
+    fs.writeFileSync(
+      tmpPath,
+      JSON.stringify({ endpoint: normalized, handle: creds.handle, token: creds.token }, null, 2),
+      { encoding: "utf8" }
+    );
     fs.renameSync(tmpPath, filePath);
+    renamed = true;
     if (process.platform === "win32") {
       applyAndVerifyWindowsAcl(filePath);
     } else {
@@ -181,6 +215,13 @@ export function saveCredentials(creds: StoredCredentials, homeDir = os.homedir()
       fs.rmSync(tmpPath, { force: true });
     } catch {
       // Ignore cleanup error.
+    }
+    if (renamed) {
+      try {
+        fs.rmSync(filePath, { force: true });
+      } catch {
+        // Ignore cleanup error.
+      }
     }
     throw err;
   }
@@ -245,14 +286,14 @@ export async function authenticateViaDeviceFlow(opts: DeviceFlowOptions): Promis
     redirect: "error",
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
-  const startData = (await startResp.json().catch(() => ({}))) as {
+  const startData = await readJsonResponse<{
     device_code?: string;
     user_code?: string;
     verification_uri?: string;
     expires_in?: number;
     interval?: number;
     error?: string;
-  };
+  }>(startResp);
   if (!startResp.ok || !startData.device_code || !startData.user_code) {
     throw new Error(startData.error || `Failed to start login (HTTP ${startResp.status}).`);
   }
@@ -276,13 +317,13 @@ export async function authenticateViaDeviceFlow(opts: DeviceFlowOptions): Promis
       redirect: "error",
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
-    const pollData = (await pollResp.json().catch(() => ({}))) as {
+    const pollData = await readJsonResponse<{
       status?: string;
       token?: string;
       user?: { handle?: string };
       error?: string;
       error_description?: string;
-    };
+    }>(pollResp);
     if (!pollResp.ok) {
       throw new Error(pollData.error || `Login verification failed (HTTP ${pollResp.status}).`);
     }
@@ -355,7 +396,7 @@ export async function publishPortfolio(
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
 
-  const data = (await resp.json().catch(() => ({}))) as Partial<PublishResult> & { error?: string };
+  const data = await readJsonResponse<Partial<PublishResult> & { error?: string }>(resp);
   if (resp.status === 401) {
     const err = new Error("Saved login expired or was revoked. Run `npx aifolio --logout` and try again.");
     (err as Error & { status?: number }).status = 401;

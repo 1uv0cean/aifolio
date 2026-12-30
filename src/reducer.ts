@@ -5,6 +5,7 @@ import {
   MIN_AXIS_SAMPLES,
   MIN_DIRECT_DAYS_FOR_SCORE,
   MIN_DIRECT_SESSIONS_FOR_SCORE,
+  MIN_SPECTRUM_CLASSIFIED_COVERAGE,
   MIN_VERIFY_OUTCOME_COVERAGE,
   PayloadV2Schema,
   SCHEMA_VERSION,
@@ -346,11 +347,19 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
     }
   }
 
-  const activity = buildActivityFromDaily(directDailyCounts, submission.windowStart, submission.windowEnd);
+  // For window="all" with exclusions, derive windowStart strictly from visible direct dates
+  // so hidden tools cannot shift the public start date or digest!
+  const visibleDailyDates = [...directDailyCounts.keys()].sort();
+  const effectiveWindowStart =
+    submission.window === "all" && excludeSet.size > 0
+      ? (visibleDailyDates[0] ?? submission.windowEnd)
+      : submission.windowStart;
+
+  const activity = buildActivityFromDaily(directDailyCounts, effectiveWindowStart, submission.windowEnd);
   const endMs = Date.parse(`${submission.windowEnd}T00:00:00Z`);
   const windowSpanDays = Math.min(
     366,
-    Math.max(1, Math.floor((endMs - Date.parse(`${submission.windowStart}T00:00:00Z`)) / 86_400_000) + 1)
+    Math.max(1, Math.floor((endMs - Date.parse(`${effectiveWindowStart}T00:00:00Z`)) / 86_400_000) + 1)
   );
 
   // Axis 1: Harness (direct tools ONLY — adding metadata_only tools cannot alter harness score!)
@@ -421,7 +430,10 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
     designReview: spectrumPcts[4],
   };
   const spectrumAvailable =
-    classifiedTotal >= MIN_AXIS_SAMPLES && classifiedTotal >= Math.ceil(directSessions * 0.8);
+    classifiedTotal >= MIN_AXIS_SAMPLES &&
+    classifiedTotal >= Math.ceil(directSessions * 0.8) &&
+    totalToolCalls > 0 &&
+    classifiedTotal / totalToolCalls >= MIN_SPECTRUM_CLASSIFIED_COVERAGE;
   const unroundedProbs = classifiedCounts.map((c) => (classifiedTotal > 0 ? c / classifiedTotal : 0)).filter((p) => p > 0);
   const entropy = unroundedProbs.reduce((acc, p) => acc - p * Math.log(p), 0);
   const normalizedEntropy = Math.log(5) > 0 ? entropy / Math.log(5) : 0;
@@ -454,12 +466,14 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
     consistencyScore !== null,
   ].filter(Boolean).length;
 
+  const discoveryIncomplete = directSessions > 0 && scanCoverage.skippedUnreadable >= directSessions;
+
   let insufficientReason: PayloadV2["eligibility"]["insufficientReason"] = "none";
   if (directSessions < MIN_DIRECT_SESSIONS_FOR_SCORE) {
     insufficientReason = "insufficient_direct_sessions";
   } else if (activity.activeDays < MIN_DIRECT_DAYS_FOR_SCORE) {
     insufficientReason = "insufficient_active_days";
-  } else if (availableAxesCount < 5) {
+  } else if (availableAxesCount < 5 || discoveryIncomplete) {
     insufficientReason = "missing_required_axis";
   }
 
@@ -496,7 +510,7 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
     cliVersion: submission.cliVersion,
     provenance: submission.provenance,
     window: submission.window,
-    windowStart: submission.windowStart,
+    windowStart: effectiveWindowStart,
     windowEnd: submission.windowEnd,
     generatedAt: submission.generatedAt,
     privacy: {
@@ -755,7 +769,7 @@ export function buildSyntheticDemoSubmission(): SubmissionV2 {
         observed: {
           available: true,
           tasks: codexSessions,
-          toolCalls: codexSessions * 7,
+          toolCalls: Math.max(codexSessions * 7, 515),
           planModeTasks: Math.round(codexSessions * 0.28),
           subagentParentTasks: Math.round(codexSessions * 0.1),
           childSubagentRuns: 0,

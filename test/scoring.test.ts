@@ -131,10 +131,52 @@ describe("V2.1 schema, reducer, golden parity & scoring invariants (read-only)",
     const r2 = reduceSubmissionV2(pert, { excludeTools: ["codex"] });
     expect(r1.contentDigest).toBe(r2.contentDigest);
     expect(r1.scanCoverage).toEqual(r2.scanCoverage);
+
+    // window="all" hiding Codex MUST derive windowStart strictly from visible Claude dates!
+    const allSub = structuredClone(baseSub);
+    allSub.window = "all";
+    const cOld = allSub.tools.find((t) => t.id === "codex")!;
+    const claudeStart = allSub.tools.find((t) => t.id === "claude-code")!.dailySessions[0].date;
+    cOld.dailySessions[0].date = "2026-01-10";
+    allSub.windowStart = "2026-01-10";
+    const a1 = reduceSubmissionV2(allSub, { excludeTools: ["codex"] });
+    const allPert = structuredClone(allSub);
+    allPert.tools.find((t) => t.id === "codex")!.dailySessions[0].date = "2026-01-05";
+    allPert.windowStart = "2026-01-05";
+    const a2 = reduceSubmissionV2(allPert, { excludeTools: ["codex"] });
+    expect(a1.windowStart).toBe(claudeStart);
+    expect(a2.windowStart).toBe(claudeStart);
+    expect(a1.contentDigest).toBe(a2.contentDigest);
   });
 
-  it("rejects all 23 golden invalid variants (13 R1 + 10 R2 cross-field invariants)", () => {
-    expect(GOLDEN.invalidSubmissions.length).toBe(23);
+  it("withholds spectrum/composite on low classified ratio (9.6%) and unreadable >= directSessions (P1-6)", () => {
+    const low = buildSyntheticDemoSubmission();
+    const lc = low.tools.find((t) => t.id === "claude-code")!;
+    lc.observed.toolCalls = 1458;
+    lc.observed.spectrumCounts = {
+      feature: 40,
+      debug: 40,
+      testVerify: 20,
+      refactor: 20,
+      designReview: 20,
+      unclassified: 1318,
+    };
+    low.tools = [lc];
+    const lr = reduceSubmissionV2(low);
+    expect(lr.axes.spectrum.score).toBeNull();
+    expect(lr.overallScore).toBeNull();
+
+    const unread = buildSyntheticDemoSubmission();
+    const uc = unread.tools.find((t) => t.id === "claude-code")!;
+    uc.coverage.skippedUnreadable = uc.sessions;
+    unread.tools = [uc];
+    const ur = reduceSubmissionV2(unread);
+    expect(ur.overallScore).toBeNull();
+    expect(ur.archetype).toBe("insufficient_evidence");
+  });
+
+  it("rejects all 29 golden invalid variants (13 R1 + 10 R2 + 6 R3 cross-field invariants)", () => {
+    expect(GOLDEN.invalidSubmissions.length).toBe(29);
     for (const entry of GOLDEN.invalidSubmissions) {
       const parsed = SubmissionV2Schema.safeParse(entry.data);
       expect(parsed.success, `variant '${entry.name}' must be rejected`).toBe(false);

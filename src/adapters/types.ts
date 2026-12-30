@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ScanCache } from "../scan-cache.js";
@@ -150,24 +151,75 @@ export function toDateBucket(rawTimestamp: unknown, nowMs = Date.now()): string 
   return ms === null ? null : new Date(ms).toISOString().slice(0, 10);
 }
 
+export interface TimestampClassification {
+  ms: number | null;
+  kind: "ok" | "missing" | "invalid" | "future";
+  rawMs: number | null;
+}
+
+/**
+ * Classifies timestamps while distinguishing missing/invalid from future (> nowMs).
+ */
+export function classifyTimestamp(rawTimestamp: unknown, nowMs = Date.now()): TimestampClassification {
+  if (rawTimestamp === null || rawTimestamp === undefined || rawTimestamp === "") {
+    return { ms: null, kind: "missing", rawMs: null };
+  }
+  let ms: number;
+  if (typeof rawTimestamp === "number") {
+    if (!Number.isFinite(rawTimestamp)) return { ms: null, kind: "invalid", rawMs: null };
+    ms = rawTimestamp < 1e12 ? rawTimestamp * 1000 : rawTimestamp;
+  } else if (typeof rawTimestamp === "string") {
+    const parsed = Date.parse(rawTimestamp);
+    if (Number.isNaN(parsed)) return { ms: null, kind: "invalid", rawMs: null };
+    ms = parsed;
+  } else {
+    return { ms: null, kind: "invalid", rawMs: null };
+  }
+  if (ms < Date.UTC(2020, 0, 1)) return { ms: null, kind: "invalid", rawMs: ms };
+  if (ms > nowMs) return { ms: null, kind: "future", rawMs: ms };
+  return { ms, kind: "ok", rawMs: ms };
+}
+
 /**
  * Strict timestamp parser rejecting future timestamps beyond nowMs.
  */
 export function getTimestampMs(rawTimestamp: unknown, nowMs = Date.now()): number | null {
-  if (rawTimestamp === null || rawTimestamp === undefined) return null;
-  let ms: number;
-  if (typeof rawTimestamp === "number") {
-    if (!Number.isFinite(rawTimestamp)) return null;
-    ms = rawTimestamp < 1e12 ? rawTimestamp * 1000 : rawTimestamp;
-  } else if (typeof rawTimestamp === "string") {
-    const parsed = Date.parse(rawTimestamp);
-    if (Number.isNaN(parsed)) return null;
-    ms = parsed;
-  } else {
+  return classifyTimestamp(rawTimestamp, nowMs).ms;
+}
+
+/**
+ * Bounded head+tail content fingerprint (first 4 KiB + last 4 KiB + size)
+ * to detect equal-size, preserved-mtime replacements without hashing full logs.
+ */
+export async function fingerprintFileHeadTail(filePath: string, size: number): Promise<string | null> {
+  const SAMPLE = 4096;
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(filePath, "r");
+    const h = createHash("sha256");
+    h.update(String(size));
+    h.update(":");
+    if (size <= SAMPLE * 2) {
+      const buf = Buffer.allocUnsafe(Math.max(0, size));
+      if (size > 0) {
+        const { bytesRead } = await handle.read(buf, 0, size, 0);
+        h.update(buf.subarray(0, bytesRead));
+      }
+    } else {
+      const head = Buffer.allocUnsafe(SAMPLE);
+      const tail = Buffer.allocUnsafe(SAMPLE);
+      const r1 = await handle.read(head, 0, SAMPLE, 0);
+      const r2 = await handle.read(tail, 0, SAMPLE, size - SAMPLE);
+      h.update(head.subarray(0, r1.bytesRead));
+      h.update(":");
+      h.update(tail.subarray(0, r2.bytesRead));
+    }
+    return h.digest("hex").slice(0, 16);
+  } catch {
     return null;
+  } finally {
+    await handle?.close().catch(() => {});
   }
-  if (ms < Date.UTC(2020, 0, 1) || ms > nowMs) return null;
-  return ms;
 }
 
 export function isUncPath(p: string): boolean {
@@ -389,6 +441,7 @@ export async function walkFilesSafeAsync(
   };
   if (!rootDir || isUncPath(rootDir)) return result;
 
+  let rootReal = "";
   try {
     const lst = await fs.promises.lstat(rootDir);
     if (lst.isSymbolicLink()) {
@@ -396,7 +449,7 @@ export async function walkFilesSafeAsync(
       return result;
     }
     if (!lst.isDirectory()) return result;
-    await fs.promises.realpath(rootDir);
+    rootReal = await fs.promises.realpath(rootDir);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code !== "ENOENT" && code !== "ENOTDIR") {
@@ -404,86 +457,91 @@ export async function walkFilesSafeAsync(
     }
     return result;
   }
+  const normRoot = process.platform === "win32" ? rootReal.toLowerCase() : rootReal;
+  const normPrefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`;
+  const isWithinRoot = (candidate: string): boolean => {
+    const resolved = path.resolve(candidate);
+    const norm = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    return norm === normRoot || norm.startsWith(normPrefix);
+  };
 
   const maxDepth = opts.maxDepth ?? 5;
   const maxFiles = opts.maxFiles ?? 1500;
   const maxVisited = opts.maxVisitedEntries ?? 12_000;
   const minMtimeMs = opts.minMtimeMs ?? 0;
+  const dirConcurrency = 16;
+  const statConcurrency = 16;
   let visited = 0;
 
-  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootReal, depth: 0 }];
   let qIdx = 0;
-
-  const drainWorker = async () => {
-    while (qIdx < queue.length) {
-      if (visited >= maxVisited) {
-        result.truncated = true;
-        return;
-      }
-      const item = queue[qIdx++];
-      let entries: fs.Dirent[];
-      try {
-        entries = await fs.promises.readdir(item.dir, { withFileTypes: true });
-      } catch {
-        result.skippedUnreadable += 1;
-        continue;
-      }
-      const fileChecks: string[] = [];
-      for (const entry of entries) {
-        visited += 1;
-        if (visited > maxVisited) {
-          result.truncated = true;
-          return;
-        }
-        if (entry.isSymbolicLink()) {
-          result.skippedSymlinks += 1;
-          continue;
-        }
-        const fullPath = path.join(item.dir, entry.name);
-        if (entry.isDirectory()) {
-          if (entry.name === "node_modules" || entry.name === ".git") continue;
-          if (opts.skipDirNames && opts.skipDirNames.has(entry.name)) continue;
-          if (item.depth >= maxDepth) {
-            result.truncated = true;
-            continue;
-          }
-          queue.push({ dir: fullPath, depth: item.depth + 1 });
-        } else if (entry.isFile()) {
-          if (!opts.matchName(fullPath, entry.name)) continue;
-          fileChecks.push(fullPath);
-        }
-      }
-      if (fileChecks.length > 0) {
-        await Promise.all(
-          fileChecks.map(async (fullPath) => {
-            try {
-              const lst = await fs.promises.lstat(fullPath);
-              if (lst.isSymbolicLink()) {
-                result.skippedSymlinks += 1;
-                return;
-              }
-              if (lst.mtimeMs < minMtimeMs) return;
-              result.files.push({ path: fullPath, size: lst.size, mtimeMs: lst.mtimeMs });
-            } catch {
-              result.skippedUnreadable += 1;
-            }
-          })
-        );
-      }
-    }
-  };
-
-  // Run up to 16 directory reads concurrently while queue grows dynamically.
-  const dirConcurrency = 16;
   const active = new Set<Promise<void>>();
+
   const launchMore = () => {
     while (active.size < dirConcurrency && qIdx < queue.length && visited < maxVisited) {
-      const p = drainWorker().finally(() => {
+      const item = queue[qIdx++];
+      const p = processDir(item).finally(() => {
         active.delete(p);
       });
       active.add(p);
     }
   };
+
+  const processDir = async (item: { dir: string; depth: number }) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(item.dir, { withFileTypes: true });
+    } catch {
+      result.skippedUnreadable += 1;
+      return;
+    }
+    const fileChecks: string[] = [];
+    for (const entry of entries) {
+      visited += 1;
+      if (visited > maxVisited) {
+        result.truncated = true;
+        break;
+      }
+      if (entry.isSymbolicLink()) {
+        result.skippedSymlinks += 1;
+        continue;
+      }
+      const fullPath = path.join(item.dir, entry.name);
+      if (!isWithinRoot(fullPath)) {
+        result.skippedSymlinks += 1;
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (entry.name === "node_modules" || entry.name === ".git") continue;
+        if (opts.skipDirNames && opts.skipDirNames.has(entry.name)) continue;
+        if (item.depth >= maxDepth) {
+          result.truncated = true;
+          continue;
+        }
+        queue.push({ dir: fullPath, depth: item.depth + 1 });
+        launchMore();
+      } else if (entry.isFile()) {
+        if (!opts.matchName(fullPath, entry.name)) continue;
+        fileChecks.push(fullPath);
+      }
+    }
+    if (fileChecks.length > 0) {
+      await runWithConcurrency(fileChecks, statConcurrency, async (fullPath) => {
+        try {
+          const lst = await fs.promises.lstat(fullPath);
+          if (lst.isSymbolicLink()) {
+            result.skippedSymlinks += 1;
+            return;
+          }
+          if (lst.mtimeMs < minMtimeMs) return;
+          result.files.push({ path: fullPath, size: lst.size, mtimeMs: lst.mtimeMs });
+        } catch {
+          result.skippedUnreadable += 1;
+        }
+      });
+    }
+  };
+
   launchMore();
   while (active.size > 0) {
     await Promise.race(active);

@@ -98,6 +98,39 @@ const invalidSubmissions = [
     c.tools[0].observed.toolCalls = 0;
     return c;
   })()],
+  // 6 Codex R3 cross-field invariants
+  ["spectrum_exceeds_tool_calls", (() => {
+    const c = clone();
+    c.tools[0].observed.toolCalls = 1;
+    return c;
+  })()],
+  ["tier_count_with_unit_none", (() => {
+    const c = clone();
+    c.tools[0].modelTiers.unit = "none";
+    return c;
+  })()],
+  ["direct_tool_reason_not_installed", (() => {
+    const c = clone();
+    c.tools[0].reasonCode = "not_installed";
+    return c;
+  })()],
+  ["claude_mode_composer_unsupported", (() => {
+    const c = clone();
+    c.tools[0].modes = ["composer"];
+    return c;
+  })()],
+  ["generated_at_predates_window_end", (() => {
+    const c = clone();
+    c.generatedAt = "2026-07-01T00:00:00.000Z";
+    return c;
+  })()],
+  ["all_window_367_inclusive_days", (() => {
+    const c = clone();
+    c.window = "all";
+    c.windowStart = "2025-12-29";
+    c.windowEnd = "2026-12-30";
+    return c;
+  })()],
 ];
 
 const demoPayload = buildSyntheticDemoPayload();

@@ -10,6 +10,7 @@ import {
   addUnique,
   countNonEmptyEntries,
   createEmptySignal,
+  fingerprintFileHeadTail,
   isNonEmptyRegularFile,
   makeWindowKey,
   readJsonSafe,
@@ -22,7 +23,7 @@ import {
   type WalkFileEntry,
 } from "./types.js";
 
-const PARSER_VERSION = 3;
+const PARSER_VERSION = 4;
 const SKIP_DIRS = new Set(["tool-results", "memory", "tasks", "session-env", "file-history"]);
 
 function hasValidHookEntry(entry: unknown): boolean {
@@ -228,29 +229,53 @@ export const claudeCodeAdapter: ToolAdapter = {
 
     const windowKey = makeWindowKey(opts.cutoffMs, opts.nowMs);
     const perFileResults: ClaudeCachedFile[] = [];
-    const uncached: WalkFileEntry[] = [];
+    const uncached: Array<WalkFileEntry & { fp: string }> = [];
+    const fpByPath = new Map<string, string>();
+
+    if (opts.cache) {
+      await runWithConcurrency(walked.files, 16, async (entry) => {
+        const fp = (await fingerprintFileHeadTail(entry.path, entry.size)) ?? "";
+        fpByPath.set(entry.path, fp);
+      });
+    }
 
     for (const entry of walked.files) {
-      const cached = opts.cache?.get<ClaudeCachedFile>(this.id, PARSER_VERSION, entry.path, entry, windowKey);
+      const fp = fpByPath.get(entry.path) ?? "";
+      const cached = opts.cache?.get<ClaudeCachedFile>(
+        this.id,
+        PARSER_VERSION,
+        entry.path,
+        { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+        windowKey,
+        opts.nowMs
+      );
       if (cached) {
         perFileResults.push(cached);
       } else {
-        uncached.push(entry);
+        uncached.push({ ...entry, fp });
       }
     }
 
-    const cacheIfStable = (entry: WalkFileEntry, data: ClaudeCachedFile) => {
-      if (data.readFailed) return;
+    const cacheIfStable = (entry: WalkFileEntry & { fp: string }, data: ClaudeCachedFile) => {
+      if (data.readFailed || !entry.fp) return;
       const after = statRegularFile(entry.path);
       if (after && after.size === entry.size && after.mtimeMs === entry.mtimeMs) {
-        opts.cache?.set(this.id, PARSER_VERSION, entry.path, entry, data, windowKey);
+        opts.cache?.set(
+          this.id,
+          PARSER_VERSION,
+          entry.path,
+          { size: entry.size, mtimeMs: entry.mtimeMs, fp: entry.fp },
+          data,
+          windowKey,
+          data.earliestFutureTsMs
+        );
       }
     };
 
     if (uncached.length > 0) {
       const cpuCount = typeof os.availableParallelism === "function" ? os.availableParallelism() : 2;
       const workerScript = uncached.length >= 24 && cpuCount >= 2 ? resolveWorkerScript() : null;
-      const missing: WalkFileEntry[] = [];
+      const missing: Array<WalkFileEntry & { fp: string }> = [];
       if (workerScript) {
         try {
           const parsedMap = await parseFilesWithWorkerPool(uncached, opts.cutoffMs, opts.nowMs, workerScript);
@@ -286,6 +311,7 @@ export const claudeCodeAdapter: ToolAdapter = {
     for (const f of perFileResults) {
       signal.coverage.skippedOversizedLines += f.oversizedLines;
       signal.coverage.undatedRecords += f.undatedRecords;
+      signal.coverage.skippedUnreadable += f.parseErrors;
       if (f.readFailed) signal.coverage.skippedUnreadable += 1;
 
       const inWindow =

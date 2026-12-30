@@ -37,15 +37,15 @@ npx aifolio --exclude-tool cursor --publish
 
 - **Closed V2.1 schema:** Strict validation enforces cross-field invariants, exact window spans, per-tool capability checks, and per-tool coverage counts so excluded tools never alter the public digest.
 - **No fabricated or metadata-inflated metrics:** Metadata-only and config-only tools are tracked separately (`metadataSessions`, `inventoryHarness`) and never alter behavioral scores, direct shares, or `overallScore`.
-- **Coverage-gated monotone scoring:** Composite scores (`0–100`) require **30+ direct sessions over 7+ days**, all 5 axes meeting minimum sample/coverage gates (30+ observations and >=80% coverage where applicable, >=80% verification outcome coverage when edits are checked), with no step-volume, tool-breadth, or unknown-outcome bonuses.
+- **Coverage-gated monotone scoring:** Composite scores (`0–100`) require **30+ direct sessions over 7+ days**, all 5 axes meeting minimum sample/coverage gates (30+ observations, >=80% classified calls for Work Spectrum, and >=80% verification outcome coverage when edits are checked), with no step-volume, tool-breadth, or unknown-outcome bonuses. Materially incomplete scans (`skippedUnreadable >= directSessions`) withhold `overallScore`.
 - **Exact conservation:** Direct tool shares and work-spectrum percentages use largest-remainder rounding to sum to exact `100` (or `0`). Cache-read ratios explicitly record `turn_weighted_tool_mean`; token volume buckets record `largest_tool_bucket`.
 - **Privacy by design:** Prompts, source code, file paths, repo names, emails, tokens, and raw MCP server names are never exported.
 
 ## Requirements & caching
 
-- **Node.js >= 22.13.0** (uses unflagged built-in read-only `node:sqlite`; optional `sql.js` fallback is intentionally **not** bundled to keep cold installs small).
-- Local incremental aggregate cache is stored at `~/.aifolio/scan-cache-v3.json` keyed by opaque hashed file path + window (`--no-cache` to bypass, `--clear-cache` to delete).
-- SQLite temp copies (only when direct read-only open fails) live inside app-private `~/.aifolio/tmp-sqlite` with explicit ownership metadata; `os.tmpdir()` is never swept.
+- **Node.js `>=22.13.0 <23.0.0 || >=23.4.0`** (uses unflagged built-in read-only `node:sqlite`; optional `sql.js` fallback is intentionally **not** bundled to keep cold installs small).
+- Local incremental aggregate cache is stored at `~/.aifolio/scan-cache-v4.json` keyed by opaque hashed file path + window + head/tail content fingerprint + future-event invalidation (`--no-cache` to bypass, `--clear-cache` to delete).
+- SQLite reads enforce a 100 MiB guard on both live open and fallback copy, refuse raw copies when a WAL sidecar is present/indeterminate, and keep temp copies inside app-private `~/.aifolio/tmp-sqlite` with explicit ownership metadata (`os.tmpdir()` is never swept).
 
 ## Options
 

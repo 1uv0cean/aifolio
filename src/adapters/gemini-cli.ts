@@ -4,9 +4,9 @@ import { categorizeMcpServer, classifyModelTier } from "../privacy.js";
 import {
   addMcpCategory,
   addUnique,
+  classifyTimestamp,
   countNonEmptyEntries,
   createEmptySignal,
-  getTimestampMs,
   isNonEmptyRegularFile,
   readJsonSafe,
   runWithConcurrency,
@@ -82,11 +82,13 @@ export const geminiCliAdapter: ToolAdapter = {
 
       if (entry.path.endsWith(".jsonl")) {
         const stats = await streamJsonlBytes(entry.path, (rec) => {
-          const tsMs = getTimestampMs(rec.timestamp ?? rec.startTime ?? rec.lastUpdated, opts.nowMs);
-          if (tsMs === null) {
+          const tc = classifyTimestamp(rec.timestamp ?? rec.startTime ?? rec.lastUpdated, opts.nowMs);
+          if (tc.kind === "future") return;
+          if (tc.ms === null) {
             signal.coverage.undatedRecords += 1;
             return;
           }
+          const tsMs = tc.ms;
           if (tsMs < opts.cutoffMs || tsMs > opts.nowMs) return;
           dates.add(new Date(tsMs).toISOString().slice(0, 10));
           hasMsgs = true;
@@ -104,16 +106,17 @@ export const geminiCliAdapter: ToolAdapter = {
           signal.coverage.skippedUnreadable += 1;
           return;
         }
-        const fileTs = getTimestampMs(data.startTime ?? data.lastUpdated, opts.nowMs);
         if (Array.isArray(data.messages) && data.messages.length > 0) {
           for (const msg of data.messages) {
             if (!msg || typeof msg !== "object") continue;
             const m = msg as Record<string, unknown>;
-            const md = getTimestampMs(m.timestamp, opts.nowMs) ?? fileTs;
-            if (md === null) {
+            const tc = classifyTimestamp(m.timestamp, opts.nowMs);
+            if (tc.kind === "future") continue;
+            if (tc.ms === null) {
               signal.coverage.undatedRecords += 1;
               continue;
             }
+            const md = tc.ms;
             if (md < opts.cutoffMs || md > opts.nowMs) continue;
             hasMsgs = true;
             dates.add(new Date(md).toISOString().slice(0, 10));

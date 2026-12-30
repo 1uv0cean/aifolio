@@ -7,8 +7,15 @@ import { claudeCodeAdapter } from "../src/adapters/claude-code.js";
 import { codexAdapter } from "../src/adapters/codex.js";
 import { copilotAdapter } from "../src/adapters/copilot.js";
 import { cursorAdapter } from "../src/adapters/cursor.js";
+import { geminiCliAdapter } from "../src/adapters/gemini-cli.js";
 import { opencodeAdapter } from "../src/adapters/opencode.js";
-import { streamJsonlBytes, walkFilesSafe, type AdapterScanOptions } from "../src/adapters/types.js";
+import {
+  fingerprintFileHeadTail,
+  streamJsonlBytes,
+  walkFilesSafe,
+  walkFilesSafeAsync,
+  type AdapterScanOptions,
+} from "../src/adapters/types.js";
 import { windsurfAdapter } from "../src/adapters/windsurf.js";
 import { ScanCache } from "../src/scan-cache.js";
 import { openReadOnlySqlite, reclaimStaleTempDirs } from "../src/sqlite.js";
@@ -89,20 +96,58 @@ describe("streamJsonlBytes, walkFilesSafe, ScanCache & SQLite safety", () => {
     expect(dWalk.truncated).toBe(true);
   });
 
-  it("ScanCache enforces exact windowKey, exact mtimeMs, and refuses to cache readFailed entries (P1-1)", () => {
+  it("ScanCache v4 enforces exact windowKey, exact mtimeMs, content fp, future invalidation, and refuses readFailed (P1-1)", async () => {
     const home = mkTemp();
     const cache = new ScanCache({ homeDir: home, enabled: true });
     const f = path.join(home, "x.jsonl");
-    cache.set("claude-code", 3, f, { size: 10, mtimeMs: 1000.5 }, { readFailed: true, activeDates: [] }, "w1");
-    expect(cache.get("claude-code", 3, f, { size: 10, mtimeMs: 1000.5 }, "w1")).toBeNull();
+    cache.set("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, { readFailed: true, activeDates: [] }, "w1");
+    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1")).toBeNull();
 
-    cache.set("claude-code", 3, f, { size: 10, mtimeMs: 1000.5 }, { ok: true, activeDates: ["2026-12-29"] }, "w1");
-    expect(cache.get("claude-code", 3, f, { size: 10, mtimeMs: 1001.5 }, "w1")).toBeNull(); // +1ms must MISS!
-    expect(cache.get("claude-code", 3, f, { size: 10, mtimeMs: 1000.5 }, "w2")).toBeNull(); // different window must MISS!
-    expect(cache.get("claude-code", 3, f, { size: 10, mtimeMs: 1000.5 }, "w1")).toEqual({
+    cache.set("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, { ok: true, activeDates: ["2026-12-29"] }, "w1", 2000);
+    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1001.5, fp: "abc" }, "w1", 1500)).toBeNull(); // +1ms must MISS!
+    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "def" }, "w1", 1500)).toBeNull(); // changed fp must MISS!
+    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w2", 1500)).toBeNull(); // different window must MISS!
+    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1", 1500)).toEqual({
       ok: true,
       activeDates: ["2026-12-29"],
     });
+    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1", 2000)).toBeNull(); // future event now eligible -> MISS & evict!
+    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1", 1500)).toBeNull(); // evicted above!
+
+    // Equal-size preserved-mtime replacement fingerprint MUST change!
+    fs.writeFileSync(f, JSON.stringify({ type: "assistant", name: "Edit" }) + "\n");
+    const st1 = fs.statSync(f);
+    const fp1 = await fingerprintFileHeadTail(f, st1.size);
+    fs.writeFileSync(f, JSON.stringify({ type: "assistant", name: "Read" }) + "\n");
+    fs.utimesSync(f, st1.atime, st1.mtime);
+    const st2 = fs.statSync(f);
+    const fp2 = await fingerprintFileHeadTail(f, st2.size);
+    expect(st2.size).toBe(st1.size);
+    expect(fp2).not.toBe(fp1);
+  });
+
+  it("walkFilesSafeAsync overlaps dir reads, bounds stat concurrency, and preserves prefix when capped (P1-2)", async () => {
+    const dir = mkTemp();
+    for (let i = 0; i < 6; i++) {
+      const sub = path.join(dir, `d${i}`);
+      fs.mkdirSync(sub, { recursive: true });
+      fs.writeFileSync(path.join(sub, "a.jsonl"), "{}\n");
+    }
+    const rParallel = await walkFilesSafeAsync(dir, {
+      maxFiles: 20,
+      matchName: (_f, n) => n.endsWith(".jsonl"),
+    });
+    expect(rParallel.files.length).toBe(6);
+    expect(rParallel.truncated).toBe(false);
+
+    const flat = mkTemp();
+    for (let i = 0; i < 4; i++) fs.writeFileSync(path.join(flat, `f${i}.jsonl`), "{}\n");
+    const rCap = await walkFilesSafeAsync(flat, {
+      maxVisitedEntries: 3,
+      matchName: (_f, n) => n.endsWith(".jsonl"),
+    });
+    expect(rCap.truncated).toBe(true);
+    expect(rCap.files.length).toBe(3); // retained prefix instead of dropping all 3!
   });
 
   it("reclaimStaleTempDirs NEVER deletes unrelated os.tmpdir()/aifolio-db-* directories (P1-11)", async () => {
@@ -242,5 +287,97 @@ describe("adapter accuracy v2.1", () => {
     expect((await copilotAdapter.scan(baseOpts(home))).telemetryLevel).toBe("absent");
     expect((await opencodeAdapter.scan(baseOpts(home))).telemetryLevel).toBe("absent");
     expect((await windsurfAdapter.scan(baseOpts(home))).telemetryLevel).toBe("absent");
+  });
+
+  it("R4 regressions: Claude Unicode escapes & future cache invalidation, Codex reset & TOML MCP, Gemini strict msg ts, Antigravity MCP", async () => {
+    // 1) Claude Unicode-escaped type/value + same-day future event invalidation
+    const h1 = mkTemp();
+    const p1 = path.join(h1, ".claude", "projects", "esc");
+    fs.mkdirSync(p1, { recursive: true });
+    const f1 = path.join(p1, "s.jsonl");
+    fs.writeFileSync(
+      f1,
+      [
+        `{"t\\u0079pe":"ass\\u0069stant","timestamp":"2026-12-30T11:00:00.000Z","message":{"id":"e1","model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"et1","name":"Edit","input":{}},{"type":"tool_use","id":"et2","name":"Bash","input":{"command":"npm test"}}]}}`,
+        `{"type":"user","timestamp":"2026-12-30T11:01:00.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"et\\u0032","is_error":false}]}}`,
+        `{"type":"assistant","timestamp":"2026-12-30T13:00:00.000Z","message":{"id":"e2","model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"et3","name":"Read","input":{}}]}}`,
+      ].join("\n")
+    );
+    const cache1 = new ScanCache({ homeDir: h1, enabled: true });
+    const noon = Date.UTC(2026, 11, 30, 12, 0, 0);
+    const twoPm = Date.UTC(2026, 11, 30, 14, 0, 0);
+    const sNoon = await claudeCodeAdapter.scan(baseOpts(h1, { nowMs: noon, cache: cache1 }));
+    cache1.flush();
+    expect(sNoon.agentic.totalToolCalls).toBe(2);
+    expect(sNoon.agentic.verifyPassedAfterLastEditTasks).toBe(1);
+    const sTwoPm = await claudeCodeAdapter.scan(
+      baseOpts(h1, { nowMs: twoPm, cache: new ScanCache({ homeDir: h1, enabled: true }) })
+    );
+    expect(sTwoPm.agentic.totalToolCalls).toBe(3);
+
+    // 2) Codex pre-window cumulative reset (100 -> 0 -> 140 yields delta 140), non-edit does NOT emit patch, TOML MCP skips disabled/empty
+    const h2 = mkTemp();
+    const cs = path.join(h2, ".codex", "sessions", "2026", "12");
+    fs.mkdirSync(cs, { recursive: true });
+    fs.writeFileSync(
+      path.join(h2, ".codex", "config.toml"),
+      [
+        "[mcp_servers.empty_srv]",
+        "[mcp_servers.off_srv]",
+        'command = "node"',
+        "enabled = false",
+        "[mcp_servers.real_srv]",
+        'command = "npx"',
+      ].join("\n")
+    );
+    fs.writeFileSync(
+      path.join(cs, "r.jsonl"),
+      [
+        JSON.stringify({ type: "event_msg", timestamp: "2026-09-01T00:00:00.000Z", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 0 } } } }),
+        JSON.stringify({ type: "event_msg", timestamp: "2026-09-02T00:00:00.000Z", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 } } } }),
+        JSON.stringify({ type: "event_msg", timestamp: "2026-12-29T00:00:00.000Z", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 140, cached_input_tokens: 0, output_tokens: 10 } } } }),
+        JSON.stringify({ type: "response_item", timestamp: "2026-12-29T00:00:00.000Z", payload: { type: "function_call", call_id: "g1", name: "read_file", arguments: "{}" } }),
+      ].join("\n")
+    );
+    const cod = await codexAdapter.scan(baseOpts(h2));
+    expect(cod.tokenUsage.inputTokens).toBe(140);
+    expect(cod.harness.mcpRegistrations).toBe(1);
+    expect(cod.modes).not.toContain("patch");
+
+    // 3) Gemini JSON message with missing/future timestamp MUST NOT fall back to file startTime
+    const h3 = mkTemp();
+    const gDir = path.join(h3, ".gemini", "tmp", "proj", "chats");
+    fs.mkdirSync(gDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(gDir, "chat1.json"),
+      JSON.stringify({
+        startTime: "2026-12-29T10:00:00.000Z",
+        messages: [
+          { model: "gemini-2.5-pro", toolCalls: [{ name: "a" }] },
+          { timestamp: "2026-12-30T23:59:00.000Z", model: "gemini-2.5-pro", toolCalls: [{ name: "b" }] },
+        ],
+      })
+    );
+    const gem = await geminiCliAdapter.scan(baseOpts(h3));
+    expect(gem.sessions).toBe(0);
+    expect(gem.agentic.totalToolCalls).toBe(0);
+    expect(gem.coverage.undatedRecords).toBe(1);
+
+    // 4) Antigravity mcp_config skips disabled/empty servers
+    const h4 = mkTemp();
+    const aDir = path.join(h4, ".gemini", "antigravity");
+    fs.mkdirSync(aDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(aDir, "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          empty: {},
+          off: { command: "node", disabled: true },
+          live: { url: "https://mcp.example.com" },
+        },
+      })
+    );
+    const agy = await antigravityAdapter.scan(baseOpts(h4));
+    expect(agy.harness.mcpRegistrations).toBe(1);
   });
 });
