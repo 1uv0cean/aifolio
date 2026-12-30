@@ -32,5 +32,14 @@ export {
 } from "./privacy.js";
 export { computePortfolio } from "./scoring.js";
 export { collectGitCrossCheck } from "./git-signal.js";
+export {
+  authenticateViaDeviceFlow,
+  clearCredentials,
+  DEFAULT_ENDPOINT,
+  loadCredentials,
+  normalizeEndpoint,
+  publishPortfolio,
+  saveCredentials,
+} from "./publish.js";
 export { renderBadgeSvg } from "./render/badge.js";
 export { renderPortfolioHtml } from "./render/html.js";

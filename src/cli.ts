@@ -3,6 +3,14 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import { buildDefaultScanOptions, runAllAdapters, windowToCutoffMs } from "./adapters/index.js";
 import { collectGitCrossCheck } from "./git-signal.js";
+import {
+  authenticateViaDeviceFlow,
+  clearCredentials,
+  DEFAULT_ENDPOINT,
+  loadCredentials,
+  normalizeEndpoint,
+  publishPortfolio,
+} from "./publish.js";
 import { renderBadgeSvg } from "./render/badge.js";
 import { renderPortfolioHtml } from "./render/html.js";
 import { CLI_VERSION, LangOptionSchema, WindowOptionSchema, type LangOption, type WindowOption } from "./schema.js";
@@ -11,6 +19,9 @@ import { formatTerminalSummary } from "./terminal.js";
 
 interface CliArgs {
   local: boolean;
+  publish: boolean;
+  logout: boolean;
+  endpoint: string;
   json: boolean;
   outDir: string;
   period: WindowOption;
@@ -24,6 +35,9 @@ interface CliArgs {
 function parseArgs(argv: string[]): CliArgs {
   const args: CliArgs = {
     local: false,
+    publish: false,
+    logout: false,
+    endpoint: DEFAULT_ENDPOINT,
     json: false,
     outDir: path.resolve(process.cwd(), "aifolio-output"),
     period: "180d",
@@ -37,12 +51,16 @@ function parseArgs(argv: string[]): CliArgs {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--local") args.local = true;
+    else if (a === "--publish") args.publish = true;
+    else if (a === "--logout") args.logout = true;
     else if (a === "--json") args.json = true;
     else if (a === "--with-git") args.withGit = true;
     else if (a === "--show-cost") args.showCost = true;
     else if (a === "--help" || a === "-h") args.help = true;
     else if (a === "--version" || a === "-v") args.version = true;
-    else if (a === "--out" && argv[i + 1]) {
+    else if (a === "--endpoint" && argv[i + 1]) {
+      args.endpoint = normalizeEndpoint(argv[++i]);
+    } else if (a === "--out" && argv[i + 1]) {
       args.outDir = path.resolve(argv[++i]);
     } else if (a === "--period" && argv[i + 1]) {
       const parsed = WindowOptionSchema.safeParse(argv[++i]);
@@ -68,6 +86,9 @@ Usage:
   aifolio [options]
 
 Options:
+  --publish              Sign in via GitHub Device Flow and publish to hyerok.com/aifolio
+  --endpoint <url>       Override publish server (default: ${DEFAULT_ENDPOINT})
+  --logout               Remove saved local publish credentials
   --local                Save offline aifolio.html, aifolio-badge.svg, and aifolio.json
   --out <dir>            Output directory (default: ./aifolio-output)
   --json                 Print anonymized JSON payload only to stdout
@@ -97,6 +118,29 @@ function saveLocalArtifacts(
   return { htmlPath, badgePath, jsonPath };
 }
 
+async function runPublish(
+  payload: ReturnType<typeof computePortfolio>,
+  endpoint: string
+): Promise<void> {
+  let creds = loadCredentials(endpoint);
+  if (!creds) {
+    creds = await authenticateViaDeviceFlow({
+      endpoint,
+      onPrompt: ({ verificationUri, userCode }) => {
+        process.stdout.write(`\n  Sign in with GitHub:\n`);
+        process.stdout.write(`    Open : ${verificationUri}\n`);
+        process.stdout.write(`    Code : ${userCode}\n\n`);
+        process.stdout.write(`  Waiting for approval...\n`);
+      },
+    });
+  }
+  const result = await publishPortfolio(payload, { endpoint, token: creds.token });
+  process.stdout.write(`\n  Published successfully!\n`);
+  process.stdout.write(`    URL   : ${result.url}\n`);
+  process.stdout.write(`    Badge : ![aifolio](${result.badgeUrl})\n`);
+  process.stdout.write(`    OG    : ${result.ogUrl}\n\n`);
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -105,6 +149,11 @@ async function main(): Promise<void> {
   }
   if (args.version) {
     process.stdout.write(`${CLI_VERSION}\n`);
+    return;
+  }
+  if (args.logout) {
+    const removed = clearCredentials();
+    process.stdout.write(removed ? "Removed saved aifolio credentials.\n" : "No saved credentials found.\n");
     return;
   }
 
@@ -130,6 +179,15 @@ async function main(): Promise<void> {
 
   process.stdout.write(formatTerminalSummary(payload, elapsedMs));
 
+  if (args.publish) {
+    await runPublish(payload, args.endpoint);
+    if (args.local) {
+      const saved = saveLocalArtifacts(args.outDir, payload, args.lang);
+      process.stdout.write(`  Also saved local copy: ${saved.htmlPath}\n\n`);
+    }
+    return;
+  }
+
   if (args.local || !process.stdin.isTTY) {
     const saved = saveLocalArtifacts(args.outDir, payload, args.lang);
     process.stdout.write(`  Saved local portfolio:\n`);
@@ -142,11 +200,13 @@ async function main(): Promise<void> {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
     const answer = (
-      await rl.question("  [l] Save local HTML & SVG  [p] Inspect JSON  [q] Quit > ")
+      await rl.question("  [u] Publish to hyerok.com/aifolio  [l] Save local HTML & SVG  [p] Inspect JSON  [q] Quit > ")
     )
       .trim()
       .toLowerCase();
-    if (answer === "p") {
+    if (answer === "u") {
+      await runPublish(payload, args.endpoint);
+    } else if (answer === "p") {
       process.stdout.write(`\n${JSON.stringify(payload, null, 2)}\n`);
     } else if (answer === "l" || answer === "") {
       const saved = saveLocalArtifacts(args.outDir, payload, args.lang);
