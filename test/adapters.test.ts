@@ -612,4 +612,148 @@ describe("adapter accuracy v2.1", () => {
     expect(await runExits(["Process exited with code 1\nProcess exited with code 0"])).toEqual({ passed: 0, unknown: 1 });
     expect(await runExits(["Process exited with code 1", "Process exited with code 0", "Process exited with code 0"])).toEqual({ passed: 0, unknown: 1 });
   });
+
+  it("R7 B1 regressions: structural Codex output filter preserves edits/context/tests containing output labels across spellings, key order, duplicates, malformed/future/undated rows, and 35-session score parity", async () => {
+    const { buildSubmissionFromSignals } = await import("../src/scoring.js");
+    const { reduceSubmissionV2 } = await import("../src/reducer.js");
+    const { inspectSkippableCodexOutput } = await import("../src/adapters/codex.js");
+
+    const nowMs = Date.UTC(2026, 11, 30, 14, 0, 0);
+    const ts = "2026-12-29T10:00:00.000Z";
+    const futureTs = "2026-12-30T16:00:00.000Z";
+
+    // 1) Direct unit assertions on inspectSkippableCodexOutput
+    const validOut = Buffer.from(
+      JSON.stringify({ timestamp: ts, type: "response_item", payload: { call_id: "c1", output: "ok \\u0061", type: "function_call_output" } })
+    );
+    expect(inspectSkippableCodexOutput(validOut)?.skippable).toBe(true);
+    const validCustomOut = Buffer.from(
+      `  {  "payload" : { "type" : "custom_tool_call_output" , "output" : "done" , "call_id" : "c2" } , "type" : "response_item" , "timestamp" : "${ts}" }  `
+    );
+    expect(inspectSkippableCodexOutput(validCustomOut)?.skippable).toBe(true);
+    // Duplicate overriding keys must bail to JSON.parse (or follow last-key semantics)!
+    expect(
+      inspectSkippableCodexOutput(Buffer.from(`{"type":"response_item","type":"turn_context","timestamp":"${ts}","payload":{"type":"function_call_output"}}`))
+    ).toBeNull();
+    expect(
+      inspectSkippableCodexOutput(Buffer.from(`{"type":"response_item","timestamp":"${ts}","payload":{"type":"function_call_output","type":"function_call"}}`))
+    ).toBeNull();
+    // Escaped output label or non-output payload must NOT skip!
+    expect(
+      inspectSkippableCodexOutput(Buffer.from(`{"type":"response_item","timestamp":"${ts}","payload":{"type":"function_call","name":"apply_patch","arguments":"function_call_output"}}`))
+    ).toBeNull();
+    expect(
+      inspectSkippableCodexOutput(Buffer.from(`{"type":"response_item","timestamp":"${ts}","payload":{"type":"function_call_\\u006futput"}}`))
+    ).toBeNull();
+    // Malformed JSON or missing timestamp must bail to JSON.parse!
+    expect(
+      inspectSkippableCodexOutput(Buffer.from(`{"type":"response_item","timestamp":"${ts}","payload":{"type":"function_call_output","output":"broken`))
+    ).toBeNull();
+    expect(
+      inspectSkippableCodexOutput(Buffer.from(`{"type":"response_item","payload":{"type":"function_call_output","call_id":"x"}}`))
+    ).toBeNull();
+
+    // 2) Literal vs Unicode-escaped output markers in apply_patch args, custom_tool_call, turn_context, and shell test args
+    const runSingle = async (lines: string[]) => {
+      const h = mkTemp();
+      const d = path.join(h, ".codex", "sessions", "2026", "12");
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, "s.jsonl"), lines.join("\n") + "\n");
+      return codexAdapter.scan(baseOpts(h, { nowMs }));
+    };
+
+    for (const marker of ["function_call_output", "custom_tool_call_output"]) {
+      const litPatch = JSON.stringify({ type: "response_item", timestamp: ts, payload: { type: "function_call", call_id: "p1", name: "apply_patch", arguments: JSON.stringify({ patch: marker }) } });
+      const escPatch = litPatch.replace(marker, marker.replace("o", "\\u006f"));
+      const testCall = JSON.stringify({ type: "response_item", timestamp: ts, payload: { type: "function_call", call_id: "t1", name: "shell", arguments: JSON.stringify({ command: `npm test --grep ${marker}` }) } });
+      const testOut = JSON.stringify({ type: "response_item", timestamp: ts, payload: { type: "function_call_output", call_id: "t1", output: "Process exited with code 0" } });
+      const sLit = await runSingle([litPatch, testCall, testOut]);
+      const sEsc = await runSingle([escPatch, testCall, testOut]);
+      expect(sLit.agentic.totalToolCalls).toBe(2);
+      expect(sLit.agentic.editTasks).toBe(1);
+      expect(sLit.agentic.verifyPassedAfterLastEditTasks).toBe(1);
+      expect(sLit.coverage.skippedUnreadable).toBe(0);
+      expect(sEsc.agentic).toEqual(sLit.agentic);
+
+      // turn_context with output label in instructions
+      const tcLit = await runSingle([
+        JSON.stringify({ type: "turn_context", timestamp: ts, payload: { model: "gpt-5.4", instructions: `handle ${marker}` } }),
+      ]);
+      expect(tcLit.sessions).toBe(1);
+      expect(tcLit.modelTiers.frontier + tcLit.modelTiers.balanced + tcLit.modelTiers.fast + tcLit.modelTiers.unknown).toBe(1);
+    }
+
+    // 3) Duplicate keys overriding response_item -> turn_context and output -> function_call
+    const dupRes = await runSingle([
+      `{"type":"response_item","type":"turn_context","timestamp":"${ts}","payload":{"type":"function_call_output","model":"gpt-5.4"}}`,
+      `{"type":"response_item","timestamp":"${ts}","payload":{"type":"function_call_output","type":"function_call","call_id":"dup1","name":"apply_patch","arguments":"{}"}}`,
+    ]);
+    expect(dupRes.sessions).toBe(1);
+    expect(dupRes.agentic.editTasks).toBe(1);
+    expect(dupRes.agentic.totalToolCalls).toBe(1);
+
+    // 4) Malformed, future-dated, and undated output records still report parseErrors / earliestFutureTsMs / undatedRecords
+    const edgeRes = await runSingle([
+      `{"type":"response_item","timestamp":"${ts}","payload":{"type":"function_call_output","output":"unterminated`,
+      JSON.stringify({ type: "response_item", timestamp: futureTs, payload: { type: "function_call_output", call_id: "fut", output: "ok" } }),
+      JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "und", output: "ok" } }),
+    ]);
+    expect(edgeRes.coverage.skippedUnreadable).toBe(1);
+    expect(edgeRes.coverage.undatedRecords).toBe(1);
+
+    // 5) 35-session Codex corpus parity: neutral vs 1 patch with label vs 35 custom patches with label (cached & uncached)
+    const run35 = async (label: string, patchAll: boolean) => {
+      const h = mkTemp();
+      const codexDir = path.join(h, ".codex");
+      const d = path.join(codexDir, "sessions", "2026", "12");
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(codexDir, "AGENTS.md"), "# agents\n");
+      for (let i = 0; i < 35; i++) {
+        const day = 23 + (i % 7);
+        const dayTs = `2026-12-${String(day).padStart(2, "0")}T09:00:00.000Z`;
+        const rows: unknown[] = [
+          { type: "turn_context", timestamp: dayTs, payload: { model: "gpt-5.4" } },
+          { type: "event_msg", timestamp: dayTs, payload: { type: "token_count", info: { total_token_usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 20 } } } },
+        ];
+        if (patchAll || i === 0) {
+          rows.push(
+            patchAll
+              ? { type: "response_item", timestamp: dayTs, payload: { type: "custom_tool_call", call_id: `cp_${i}`, name: "apply_patch", input: `// ${label}` } }
+              : { type: "response_item", timestamp: dayTs, payload: { type: "function_call", call_id: `fp_${i}`, name: "apply_patch", arguments: JSON.stringify({ patch: label }) } }
+          );
+        }
+        rows.push(
+          { type: "response_item", timestamp: dayTs, payload: { type: "function_call", call_id: `sh_${i}`, name: "shell", arguments: JSON.stringify({ command: "npm test" }) } },
+          { type: "response_item", timestamp: dayTs, payload: { type: "function_call_output", call_id: `sh_${i}`, output: "Process exited with code 0" } }
+        );
+        fs.writeFileSync(path.join(d, `s_${i}.jsonl`), rows.map((x) => JSON.stringify(x)).join("\n") + "\n");
+      }
+      const sigFresh = await codexAdapter.scan(baseOpts(h, { nowMs }));
+      const cache = new ScanCache({ homeDir: h, enabled: true });
+      await codexAdapter.scan(baseOpts(h, { nowMs, cache }));
+      cache.flush();
+      const sigCached = await codexAdapter.scan(baseOpts(h, { nowMs, cache: new ScanCache({ homeDir: h, enabled: true }) }));
+      expect(sigCached).toEqual(sigFresh);
+      const sub = buildSubmissionFromSignals([sigFresh], { window: "90d", now: new Date(nowMs) });
+      const pay = reduceSubmissionV2(sub);
+      return { sig: sigFresh, overall: pay.overallScore, agentic: pay.axes.agentic.score };
+    };
+
+    const oneNeutral = await run35("neutral_text", false);
+    const oneFunc = await run35("function_call_output", false);
+    const oneCustom = await run35("custom_tool_call_output", false);
+    expect(oneFunc.sig.agentic).toEqual(oneNeutral.sig.agentic);
+    expect(oneCustom.sig.agentic).toEqual(oneNeutral.sig.agentic);
+    expect(oneFunc.overall).toBe(oneNeutral.overall);
+    expect(oneCustom.overall).toBe(oneNeutral.overall);
+
+    const allNeutral = await run35("neutral_text", true);
+    const allFunc = await run35("function_call_output", true);
+    const allCustom = await run35("custom_tool_call_output", true);
+    expect(allFunc.sig.agentic.editTasks).toBe(35);
+    expect(allFunc.sig.agentic).toEqual(allNeutral.sig.agentic);
+    expect(allCustom.sig.agentic).toEqual(allNeutral.sig.agentic);
+    expect(allFunc.overall).toBe(allNeutral.overall);
+    expect(allCustom.overall).toBe(allNeutral.overall);
+  });
 });

@@ -213,6 +213,11 @@ async function runPublish(
   process.stdout.write(`    URL   : ${result.url}\n`);
   process.stdout.write(`    Badge : ![aifolio](${result.badgeUrl})\n`);
   process.stdout.write(`    OG    : ${result.ogUrl}\n`);
+  if (result.superseded) {
+    process.stdout.write(
+      `    Note  : A newer publish (v${result.currentVersion ?? "newer"}) already superseded this revision (v${result.version ?? "?"}).\n`
+    );
+  }
   if (result.cachePending) {
     process.stdout.write(`    Note  : CDN cache withdrawal is pending; changes may take a few seconds.\n`);
   }

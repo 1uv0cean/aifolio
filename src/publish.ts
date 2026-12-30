@@ -23,6 +23,9 @@ export interface PublishResult {
   badgeUrl: string;
   ogUrl: string;
   updatedAt: string;
+  version?: number;
+  superseded?: boolean;
+  currentVersion?: number;
   cachePending?: boolean;
 }
 
@@ -413,6 +416,9 @@ export async function publishPortfolio(
     badgeUrl: data.badgeUrl || `${endpoint}/aifolio/badge/${data.handle}.svg`,
     ogUrl: data.ogUrl || `${endpoint}/aifolio/og/${data.handle}.png`,
     updatedAt: data.updatedAt || new Date().toISOString(),
+    ...(typeof data.version === "number" ? { version: data.version } : {}),
+    ...(data.superseded === true ? { superseded: true } : {}),
+    ...(typeof data.currentVersion === "number" ? { currentVersion: data.currentVersion } : {}),
     ...(data.cachePending ? { cachePending: true } : {}),
   };
 }

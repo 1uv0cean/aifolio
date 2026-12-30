@@ -19,7 +19,7 @@ import {
   type ToolScanSignal,
 } from "./types.js";
 
-const PARSER_VERSION = 5;
+const PARSER_VERSION = 6;
 
 const B_SESSION_META = Buffer.from("session_meta");
 const B_TURN_CONTEXT = Buffer.from("turn_context");
@@ -31,6 +31,281 @@ const B_LOCAL_SHELL_CALL = Buffer.from("local_shell_call");
 const B_FUNC_CALL_OUTPUT = Buffer.from("function_call_output");
 const B_CUSTOM_CALL_OUTPUT = Buffer.from("custom_tool_call_output");
 const B_TASK_STARTED = Buffer.from("task_started");
+
+export interface SkippableCodexOutput {
+  skippable: true;
+  tsStart: number;
+  tsEnd: number;
+  callIdStart: number;
+  callIdEnd: number;
+}
+
+function skipWs(buf: Buffer, pos: number): number {
+  const len = buf.length;
+  while (pos < len) {
+    const b = buf[pos];
+    if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) pos += 1;
+    else break;
+  }
+  return pos;
+}
+
+function isHexDigit(b: number): boolean {
+  return (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66);
+}
+
+function scanJsonString(
+  buf: Buffer,
+  pos: number
+): { next: number; start: number; end: number; hasEscape: boolean } | null {
+  const len = buf.length;
+  if (pos >= len || buf[pos] !== 0x22) return null;
+  let i = pos + 1;
+  let hasEscape = false;
+  while (i < len) {
+    const b = buf[i];
+    if (b === 0x22) return { next: i + 1, start: pos + 1, end: i, hasEscape };
+    if (b < 0x20) return null;
+    if (b === 0x5c) {
+      hasEscape = true;
+      i += 1;
+      if (i >= len) return null;
+      const esc = buf[i];
+      if (
+        esc === 0x22 || // "
+        esc === 0x5c || // \
+        esc === 0x2f || // /
+        esc === 0x62 || // b
+        esc === 0x66 || // f
+        esc === 0x6e || // n
+        esc === 0x72 || // r
+        esc === 0x74 // t
+      ) {
+        i += 1;
+        continue;
+      }
+      if (esc === 0x75) {
+        if (i + 4 >= len) return null;
+        if (
+          !isHexDigit(buf[i + 1]) ||
+          !isHexDigit(buf[i + 2]) ||
+          !isHexDigit(buf[i + 3]) ||
+          !isHexDigit(buf[i + 4])
+        ) {
+          return null;
+        }
+        i += 5;
+        continue;
+      }
+      return null;
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function skipJsonNumber(buf: Buffer, pos: number): number {
+  const len = buf.length;
+  if (pos < len && buf[pos] === 0x2d) pos += 1;
+  if (pos >= len) return -1;
+  if (buf[pos] === 0x30) {
+    pos += 1;
+    if (pos < len && buf[pos] >= 0x30 && buf[pos] <= 0x39) return -1;
+  } else if (buf[pos] >= 0x31 && buf[pos] <= 0x39) {
+    pos += 1;
+    while (pos < len && buf[pos] >= 0x30 && buf[pos] <= 0x39) pos += 1;
+  } else {
+    return -1;
+  }
+  if (pos < len && buf[pos] === 0x2e) {
+    pos += 1;
+    if (pos >= len || buf[pos] < 0x30 || buf[pos] > 0x39) return -1;
+    while (pos < len && buf[pos] >= 0x30 && buf[pos] <= 0x39) pos += 1;
+  }
+  if (pos < len && (buf[pos] === 0x65 || buf[pos] === 0x45)) {
+    pos += 1;
+    if (pos < len && (buf[pos] === 0x2b || buf[pos] === 0x2d)) pos += 1;
+    if (pos >= len || buf[pos] < 0x30 || buf[pos] > 0x39) return -1;
+    while (pos < len && buf[pos] >= 0x30 && buf[pos] <= 0x39) pos += 1;
+  }
+  return pos;
+}
+
+function matchAsciiLiteral(buf: Buffer, pos: number, lit: string): number {
+  if (pos + lit.length > buf.length) return -1;
+  for (let i = 0; i < lit.length; i++) {
+    if (buf[pos + i] !== lit.charCodeAt(i)) return -1;
+  }
+  return pos + lit.length;
+}
+
+function skipJsonValue(buf: Buffer, pos: number, depth: number): number {
+  if (depth > 64) return -1;
+  pos = skipWs(buf, pos);
+  if (pos >= buf.length) return -1;
+  const b = buf[pos];
+  if (b === 0x22) {
+    const s = scanJsonString(buf, pos);
+    return s ? s.next : -1;
+  }
+  if (b === 0x7b) {
+    pos = skipWs(buf, pos + 1);
+    if (pos >= buf.length) return -1;
+    if (buf[pos] === 0x7d) return pos + 1;
+    while (true) {
+      const k = scanJsonString(buf, pos);
+      if (!k) return -1;
+      pos = skipWs(buf, k.next);
+      if (pos >= buf.length || buf[pos] !== 0x3a) return -1;
+      pos = skipJsonValue(buf, pos + 1, depth + 1);
+      if (pos < 0) return -1;
+      pos = skipWs(buf, pos);
+      if (pos >= buf.length) return -1;
+      if (buf[pos] === 0x7d) return pos + 1;
+      if (buf[pos] !== 0x2c) return -1;
+      pos = skipWs(buf, pos + 1);
+    }
+  }
+  if (b === 0x5b) {
+    pos = skipWs(buf, pos + 1);
+    if (pos >= buf.length) return -1;
+    if (buf[pos] === 0x5d) return pos + 1;
+    while (true) {
+      pos = skipJsonValue(buf, pos, depth + 1);
+      if (pos < 0) return -1;
+      pos = skipWs(buf, pos);
+      if (pos >= buf.length) return -1;
+      if (buf[pos] === 0x5d) return pos + 1;
+      if (buf[pos] !== 0x2c) return -1;
+      pos = skipWs(buf, pos + 1);
+    }
+  }
+  if (b === 0x74) return matchAsciiLiteral(buf, pos, "true");
+  if (b === 0x66) return matchAsciiLiteral(buf, pos, "false");
+  if (b === 0x6e) return matchAsciiLiteral(buf, pos, "null");
+  if (b === 0x2d || (b >= 0x30 && b <= 0x39)) return skipJsonNumber(buf, pos);
+  return -1;
+}
+
+function bufEqualsAscii(buf: Buffer, start: number, end: number, expected: string): boolean {
+  if (end - start !== expected.length) return false;
+  for (let i = 0; i < expected.length; i++) {
+    if (buf[start + i] !== expected.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+/**
+ * Strict RFC 8259 byte-level structural inspector for Codex JSONL rows.
+ * Returns metadata ONLY when the entire line is a valid JSON object whose
+ * effective top-level `type` is `"response_item"`, effective `payload.type`
+ * is `"function_call_output"` or `"custom_tool_call_output"`, and `timestamp`
+ * is an unescaped string. On any ambiguity, escape, duplicate payload issue,
+ * or malformed syntax, returns null so the caller falls back to JSON.parse.
+ */
+export function inspectSkippableCodexOutput(buf: Buffer): SkippableCodexOutput | null {
+  let pos = skipWs(buf, 0);
+  if (pos >= buf.length || buf[pos] !== 0x7b) return null;
+  pos = skipWs(buf, pos + 1);
+  if (pos >= buf.length || buf[pos] === 0x7d) return null;
+
+  let topType: "none" | "response_item" | "other" = "none";
+  let tsStart = -1;
+  let tsEnd = -1;
+  let payloadType: "none" | "output" | "other" = "none";
+  let callIdStart = -1;
+  let callIdEnd = -1;
+
+  while (true) {
+    const key = scanJsonString(buf, pos);
+    if (!key || key.hasEscape) return null;
+    pos = skipWs(buf, key.next);
+    if (pos >= buf.length || buf[pos] !== 0x3a) return null;
+    pos = skipWs(buf, pos + 1);
+    if (pos >= buf.length) return null;
+
+    if (bufEqualsAscii(buf, key.start, key.end, "type")) {
+      const val = scanJsonString(buf, pos);
+      if (!val || val.hasEscape) return null;
+      topType = bufEqualsAscii(buf, val.start, val.end, "response_item") ? "response_item" : "other";
+      pos = val.next;
+    } else if (bufEqualsAscii(buf, key.start, key.end, "timestamp")) {
+      const val = scanJsonString(buf, pos);
+      if (!val || val.hasEscape) return null;
+      tsStart = val.start;
+      tsEnd = val.end;
+      pos = val.next;
+    } else if (bufEqualsAscii(buf, key.start, key.end, "payload")) {
+      payloadType = "none";
+      callIdStart = -1;
+      callIdEnd = -1;
+      if (buf[pos] === 0x7b) {
+        pos = skipWs(buf, pos + 1);
+        if (pos >= buf.length) return null;
+        if (buf[pos] === 0x7d) {
+          pos += 1;
+        } else {
+          while (true) {
+            const pk = scanJsonString(buf, pos);
+            if (!pk || pk.hasEscape) return null;
+            pos = skipWs(buf, pk.next);
+            if (pos >= buf.length || buf[pos] !== 0x3a) return null;
+            pos = skipWs(buf, pos + 1);
+            if (pos >= buf.length) return null;
+
+            if (bufEqualsAscii(buf, pk.start, pk.end, "type")) {
+              const pv = scanJsonString(buf, pos);
+              if (!pv || pv.hasEscape) return null;
+              payloadType =
+                bufEqualsAscii(buf, pv.start, pv.end, "function_call_output") ||
+                bufEqualsAscii(buf, pv.start, pv.end, "custom_tool_call_output")
+                  ? "output"
+                  : "other";
+              pos = pv.next;
+            } else if (bufEqualsAscii(buf, pk.start, pk.end, "call_id")) {
+              const pv = scanJsonString(buf, pos);
+              if (!pv || pv.hasEscape) return null;
+              callIdStart = pv.start;
+              callIdEnd = pv.end;
+              pos = pv.next;
+            } else {
+              pos = skipJsonValue(buf, pos, 2);
+              if (pos < 0) return null;
+            }
+            pos = skipWs(buf, pos);
+            if (pos >= buf.length) return null;
+            if (buf[pos] === 0x7d) {
+              pos += 1;
+              break;
+            }
+            if (buf[pos] !== 0x2c) return null;
+            pos = skipWs(buf, pos + 1);
+          }
+        }
+      } else {
+        pos = skipJsonValue(buf, pos, 1);
+        if (pos < 0) return null;
+      }
+    } else {
+      pos = skipJsonValue(buf, pos, 1);
+      if (pos < 0) return null;
+    }
+
+    pos = skipWs(buf, pos);
+    if (pos >= buf.length) return null;
+    if (buf[pos] === 0x7d) {
+      pos += 1;
+      break;
+    }
+    if (buf[pos] !== 0x2c) return null;
+    pos = skipWs(buf, pos + 1);
+  }
+
+  pos = skipWs(buf, pos);
+  if (pos !== buf.length) return null;
+  if (topType !== "response_item" || payloadType !== "output" || tsStart < 0) return null;
+  return { skippable: true, tsStart, tsEnd, callIdStart, callIdEnd };
+}
 
 const EXACT_EDIT_TOOLS = new Set([
   "apply_patch",
@@ -452,17 +727,33 @@ export const codexAdapter: ToolAdapter = {
         },
         {
           byteFilter: (lineBuf) => {
-            if (hasAsciiUnicodeEscape(lineBuf)) return true;
-            const isOutput =
+            const hasOutputMarker =
               lineBuf.indexOf(B_FUNC_CALL_OUTPUT) !== -1 || lineBuf.indexOf(B_CUSTOM_CALL_OUTPUT) !== -1;
-            if (isOutput) {
-              if (verifyCallIdBufs.size > 0) {
+            if (hasOutputMarker) {
+              const inspected = inspectSkippableCodexOutput(lineBuf);
+              if (!inspected) return true;
+              const tc = classifyTimestamp(
+                lineBuf.subarray(inspected.tsStart, inspected.tsEnd).toString("utf8"),
+                opts.nowMs
+              );
+              if (tc.kind !== "ok") return true;
+              if (verifyCallIdBufs.size > 0 && inspected.callIdStart >= 0) {
+                const callIdSlice = lineBuf.subarray(inspected.callIdStart, inspected.callIdEnd);
                 for (const idBuf of verifyCallIdBufs.values()) {
-                  if (lineBuf.indexOf(idBuf) !== -1) return true;
+                  if (idBuf.equals(callIdSlice)) return true;
                 }
+              }
+              if (
+                tc.ms !== null &&
+                tc.ms >= opts.cutoffMs &&
+                tc.ms <= opts.nowMs &&
+                (fileData.latestIncludedTsMs === null || tc.ms > fileData.latestIncludedTsMs)
+              ) {
+                fileData.latestIncludedTsMs = tc.ms;
               }
               return false;
             }
+            if (hasAsciiUnicodeEscape(lineBuf)) return true;
             return (
               lineBuf.indexOf(B_SESSION_META) !== -1 ||
               lineBuf.indexOf(B_TURN_CONTEXT) !== -1 ||

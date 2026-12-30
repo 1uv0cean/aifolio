@@ -136,4 +136,27 @@ describe("publish security & consent controls (P1-12)", () => {
     expect(status).not.toBe(0);
     expect(stderr).toMatch(/--yes/i);
   });
+
+  it("propagates version, superseded, and currentVersion on superseded POST responses", async () => {
+    const selfSub = { ...buildSyntheticDemoSubmission(), provenance: "self_reported_local_scan" as const };
+    const res = await publishPortfolio(selfSub, undefined, {
+      endpoint: "https://hyerok.com",
+      token: "af_test_token_1234567890",
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            handle: "octocat",
+            version: 2,
+            superseded: true,
+            currentVersion: 3,
+            url: "https://hyerok.com/aifolio/@octocat",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )) as typeof fetch,
+    });
+    expect(res.version).toBe(2);
+    expect(res.superseded).toBe(true);
+    expect(res.currentVersion).toBe(3);
+  });
 });
