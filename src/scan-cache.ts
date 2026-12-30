@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const CACHE_VERSION = 4;
+const CACHE_VERSION = 5;
 const CACHE_TTL_MS = 7 * 86_400_000;
 const MAX_CACHE_ENTRIES = 5_000;
 const MAX_READ_BYTES = 16 * 1024 * 1024;
@@ -16,6 +16,7 @@ export interface CachedFileEntry<T = unknown> {
   mtimeMs: number;
   fp: string;
   earliestFutureTsMs: number | null;
+  latestIncludedTsMs: number | null;
   expiresAt: number;
   data: T;
 }
@@ -26,7 +27,7 @@ interface CacheFileShape {
 }
 
 export function getScanCachePath(homeDir = os.homedir()): string {
-  return path.join(homeDir, ".aifolio", "scan-cache-v4.json");
+  return path.join(homeDir, ".aifolio", "scan-cache-v5.json");
 }
 
 export function hashFileKey(
@@ -74,6 +75,12 @@ function isValidEntryShape(v: unknown): v is CachedFileEntry {
   ) {
     return false;
   }
+  if (
+    e.latestIncludedTsMs !== null &&
+    (typeof e.latestIncludedTsMs !== "number" || !Number.isFinite(e.latestIncludedTsMs))
+  ) {
+    return false;
+  }
   if (typeof e.expiresAt !== "number" || !Number.isFinite(e.expiresAt)) return false;
   if (!e.data || typeof e.data !== "object" || Array.isArray(e.data)) return false;
   const d = e.data as Record<string, unknown>;
@@ -94,6 +101,10 @@ export class ScanCache {
     if (this.enabled) {
       this.load();
     }
+  }
+
+  isEnabled(): boolean {
+    return this.enabled;
   }
 
   private load(): void {
@@ -148,6 +159,11 @@ export class ScanCache {
       this.dirty = true;
       return null;
     }
+    if (typeof hit.latestIncludedTsMs === "number" && hit.latestIncludedTsMs > nowMs) {
+      this.entries.delete(key);
+      this.dirty = true;
+      return null;
+    }
     if (hit.expiresAt < Date.now()) {
       this.entries.delete(key);
       this.dirty = true;
@@ -165,7 +181,8 @@ export class ScanCache {
     stat: { size: number; mtimeMs: number; fp?: string },
     data: T,
     windowKey = "",
-    earliestFutureTsMs: number | null = null
+    earliestFutureTsMs: number | null = null,
+    latestIncludedTsMs: number | null = null
   ): void {
     if (!this.enabled) return;
     if (!data || typeof data !== "object" || Array.isArray(data)) return;
@@ -181,6 +198,10 @@ export class ScanCache {
       earliestFutureTsMs:
         typeof earliestFutureTsMs === "number" && Number.isFinite(earliestFutureTsMs)
           ? earliestFutureTsMs
+          : null,
+      latestIncludedTsMs:
+        typeof latestIncludedTsMs === "number" && Number.isFinite(latestIncludedTsMs)
+          ? latestIncludedTsMs
           : null,
       expiresAt: Date.now() + CACHE_TTL_MS,
       data,

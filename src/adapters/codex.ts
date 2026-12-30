@@ -18,7 +18,7 @@ import {
   type ToolScanSignal,
 } from "./types.js";
 
-const PARSER_VERSION = 4;
+const PARSER_VERSION = 5;
 
 const BYTE_MATCHERS = [
   Buffer.from("session_meta"),
@@ -73,6 +73,7 @@ interface CodexCachedFile {
   parseErrors: number;
   undatedRecords: number;
   earliestFutureTsMs: number | null;
+  latestIncludedTsMs: number | null;
   readFailed: boolean;
 }
 
@@ -110,8 +111,12 @@ function parseTomlMcpServers(tomlPath: string, signal: ToolScanSignal, seen: Set
       if (!curName || trimmed.startsWith("#")) continue;
       if (/^enabled\s*=\s*false\b/i.test(trimmed)) {
         curDisabled = true;
-      } else if (/^(?:command|url)\s*=\s*["'][^"']+["']/.test(trimmed)) {
-        curHasEndpoint = true;
+      } else {
+        const ep = trimmed.match(/^(?:command|url)\s*=\s*(?:"([^"]*)"|'([^']*)')/);
+        if (ep) {
+          const val = (ep[1] ?? ep[2] ?? "").trim();
+          if (val.length > 0) curHasEndpoint = true;
+        }
       }
     }
     flush();
@@ -166,16 +171,19 @@ export const codexAdapter: ToolAdapter = {
     const windowKey = makeWindowKey(opts.cutoffMs, opts.nowMs);
     const perFileResults: CodexCachedFile[] = [];
 
+    const cacheEnabled = opts.cache?.isEnabled() === true;
     await runWithConcurrency(jsonlFiles, opts.ioConcurrency ?? 6, async (entry) => {
-      const fp = opts.cache ? ((await fingerprintFileHeadTail(entry.path, entry.size)) ?? "") : "";
-      const cached = opts.cache?.get<CodexCachedFile>(
-        this.id,
-        PARSER_VERSION,
-        entry.path,
-        { size: entry.size, mtimeMs: entry.mtimeMs, fp },
-        windowKey,
-        opts.nowMs
-      );
+      const fp = cacheEnabled ? ((await fingerprintFileHeadTail(entry.path, entry.size)) ?? "") : "";
+      const cached = cacheEnabled
+        ? opts.cache?.get<CodexCachedFile>(
+            this.id,
+            PARSER_VERSION,
+            entry.path,
+            { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+            windowKey,
+            opts.nowMs
+          )
+        : null;
       if (cached) {
         perFileResults.push(cached);
         return;
@@ -188,6 +196,7 @@ export const codexAdapter: ToolAdapter = {
       let prevTotalInput = 0;
       let prevTotalCached = 0;
       let prevTotalOutput = 0;
+      let sawTotalTokenUsage = false;
       let turnContextCount = 0;
 
       const fileData: CodexCachedFile = {
@@ -212,6 +221,7 @@ export const codexAdapter: ToolAdapter = {
         parseErrors: 0,
         undatedRecords: 0,
         earliestFutureTsMs: null,
+        latestIncludedTsMs: null,
         readFailed: false,
       };
 
@@ -250,6 +260,7 @@ export const codexAdapter: ToolAdapter = {
             if (type === "event_msg" && payload.type === "token_count" && payload.info && typeof payload.info === "object") {
               const info = payload.info as Record<string, unknown>;
               if (info.total_token_usage && typeof info.total_token_usage === "object") {
+                sawTotalTokenUsage = true;
                 const tu = info.total_token_usage as Record<string, unknown>;
                 const nIn = Number(tu.input_tokens);
                 const nCa = Number(tu.cached_input_tokens);
@@ -263,6 +274,9 @@ export const codexAdapter: ToolAdapter = {
           }
 
           if (tsMs > opts.nowMs) return;
+          if (fileData.latestIncludedTsMs === null || tsMs > fileData.latestIncludedTsMs) {
+            fileData.latestIncludedTsMs = tsMs;
+          }
 
           const iso = new Date(tsMs).toISOString().slice(0, 10);
 
@@ -295,6 +309,7 @@ export const codexAdapter: ToolAdapter = {
             if (evType === "token_count" && payload.info && typeof payload.info === "object") {
               const info = payload.info as Record<string, unknown>;
               if (info.total_token_usage && typeof info.total_token_usage === "object") {
+                sawTotalTokenUsage = true;
                 const tu = info.total_token_usage as Record<string, unknown>;
                 const totalIn = Number(tu.input_tokens) || 0;
                 const totalCached = Number(tu.cached_input_tokens) || 0;
@@ -314,7 +329,7 @@ export const codexAdapter: ToolAdapter = {
                   fileData.cacheReadTokens += clampedCached;
                   fileData.outputTokens += deltaOut;
                 }
-              } else if (info.last_token_usage && typeof info.last_token_usage === "object") {
+              } else if (!sawTotalTokenUsage && info.last_token_usage && typeof info.last_token_usage === "object") {
                 const lu = info.last_token_usage as Record<string, unknown>;
                 const inp = Number(lu.input_tokens) || 0;
                 const cached = Math.min(Number(lu.cached_input_tokens) || 0, inp);
@@ -338,12 +353,22 @@ export const codexAdapter: ToolAdapter = {
               const callId = typeof payload.call_id === "string" ? payload.call_id : "";
               if (callId && verifyCalls.has(callId)) {
                 const outStr = typeof payload.output === "string" ? payload.output : "";
-                if (/(?:^|\r?\n)\s*(?:process\s+exited\s+with\s+code\s+|exit(?:ed|_code)?["']?\s*[:=]\s*)0\b/im.test(outStr)) {
-                  verifyCalls.set(callId, "passed");
-                } else if (
-                  /(?:^|\r?\n)\s*(?:process\s+exited\s+with\s+code\s+|exit(?:ed|_code)?["']?\s*[:=]\s*)[1-9]\d*\b/im.test(outStr)
-                ) {
-                  verifyCalls.set(callId, "failed");
+                const hasExit0 =
+                  /(?:^|\r?\n)\s*(?:process\s+exited\s+with\s+code\s+|exit(?:ed|_code)?["']?\s*[:=]\s*)0\b/im.test(
+                    outStr
+                  );
+                const hasExitNonZero =
+                  /(?:^|\r?\n)\s*(?:process\s+exited\s+with\s+code\s+|exit(?:ed|_code)?["']?\s*[:=]\s*)[1-9]\d*\b/im.test(
+                    outStr
+                  );
+                if (hasExit0 && hasExitNonZero) {
+                  verifyCalls.set(callId, "attempted");
+                } else if (hasExit0) {
+                  const prev = verifyCalls.get(callId);
+                  verifyCalls.set(callId, prev === "failed" ? "attempted" : "passed");
+                } else if (hasExitNonZero) {
+                  const prev = verifyCalls.get(callId);
+                  verifyCalls.set(callId, prev === "passed" ? "attempted" : "failed");
                 }
               }
               return;
@@ -437,7 +462,8 @@ export const codexAdapter: ToolAdapter = {
             { size: entry.size, mtimeMs: entry.mtimeMs, fp },
             fileData,
             windowKey,
-            fileData.earliestFutureTsMs
+            fileData.earliestFutureTsMs,
+            fileData.latestIncludedTsMs
           );
         }
       }

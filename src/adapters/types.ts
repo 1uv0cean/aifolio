@@ -2,7 +2,15 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { ScanCache } from "../scan-cache.js";
-import type { McpCategory, ModelTiers, TelemetryLevel, ToolId, ToolMode, ToolReasonCode, InstructionType } from "../schema.js";
+import type {
+  InstructionType,
+  McpCategory,
+  ModelTiers,
+  TelemetryLevel,
+  ToolId,
+  ToolMode,
+  ToolReasonCode,
+} from "../schema.js";
 
 export interface AdapterScanOptions {
   homeDir: string;
@@ -157,8 +165,20 @@ export interface TimestampClassification {
   rawMs: number | null;
 }
 
+function isValidCalendarDateStr(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [y, m, d] = value.split("-").map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+const ISO_WITH_OFFSET_RE =
+  /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-](\d{2}):?(\d{2}))$/i;
+
 /**
  * Classifies timestamps while distinguishing missing/invalid from future (> nowMs).
+ * String timestamps require an explicit UTC offset (Z or ±HH:?MM) and a real calendar date.
  */
 export function classifyTimestamp(rawTimestamp: unknown, nowMs = Date.now()): TimestampClassification {
   if (rawTimestamp === null || rawTimestamp === undefined || rawTimestamp === "") {
@@ -169,7 +189,18 @@ export function classifyTimestamp(rawTimestamp: unknown, nowMs = Date.now()): Ti
     if (!Number.isFinite(rawTimestamp)) return { ms: null, kind: "invalid", rawMs: null };
     ms = rawTimestamp < 1e12 ? rawTimestamp * 1000 : rawTimestamp;
   } else if (typeof rawTimestamp === "string") {
-    const parsed = Date.parse(rawTimestamp);
+    const trimmed = rawTimestamp.trim();
+    const m = ISO_WITH_OFFSET_RE.exec(trimmed);
+    if (!m) return { ms: null, kind: "invalid", rawMs: null };
+    if (!isValidCalendarDateStr(m[1])) return { ms: null, kind: "invalid", rawMs: null };
+    const hour = Number(m[2]);
+    const min = Number(m[3]);
+    const sec = Number(m[4]);
+    if (hour > 23 || min > 59 || sec > 59) return { ms: null, kind: "invalid", rawMs: null };
+    if (m[6] !== undefined && (Number(m[6]) > 23 || Number(m[7]) > 59)) {
+      return { ms: null, kind: "invalid", rawMs: null };
+    }
+    const parsed = Date.parse(trimmed);
     if (Number.isNaN(parsed)) return { ms: null, kind: "invalid", rawMs: null };
     ms = parsed;
   } else {
@@ -188,7 +219,7 @@ export function getTimestampMs(rawTimestamp: unknown, nowMs = Date.now()): numbe
 }
 
 /**
- * Bounded head+tail content fingerprint (first 4 KiB + last 4 KiB + size)
+ * Bounded head+middle+tail content fingerprint (first 4 KiB + middle 4 KiB + last 4 KiB + size)
  * to detect equal-size, preserved-mtime replacements without hashing full logs.
  */
 export async function fingerprintFileHeadTail(filePath: string, size: number): Promise<string | null> {
@@ -199,7 +230,7 @@ export async function fingerprintFileHeadTail(filePath: string, size: number): P
     const h = createHash("sha256");
     h.update(String(size));
     h.update(":");
-    if (size <= SAMPLE * 2) {
+    if (size <= SAMPLE * 3) {
       const buf = Buffer.allocUnsafe(Math.max(0, size));
       if (size > 0) {
         const { bytesRead } = await handle.read(buf, 0, size, 0);
@@ -207,12 +238,17 @@ export async function fingerprintFileHeadTail(filePath: string, size: number): P
       }
     } else {
       const head = Buffer.allocUnsafe(SAMPLE);
+      const mid = Buffer.allocUnsafe(SAMPLE);
       const tail = Buffer.allocUnsafe(SAMPLE);
+      const midOffset = Math.floor((size - SAMPLE) / 2);
       const r1 = await handle.read(head, 0, SAMPLE, 0);
-      const r2 = await handle.read(tail, 0, SAMPLE, size - SAMPLE);
+      const r2 = await handle.read(mid, 0, SAMPLE, midOffset);
+      const r3 = await handle.read(tail, 0, SAMPLE, size - SAMPLE);
       h.update(head.subarray(0, r1.bytesRead));
       h.update(":");
-      h.update(tail.subarray(0, r2.bytesRead));
+      h.update(mid.subarray(0, r2.bytesRead));
+      h.update(":");
+      h.update(tail.subarray(0, r3.bytesRead));
     }
     return h.digest("hex").slice(0, 16);
   } catch {
@@ -471,6 +507,21 @@ export async function walkFilesSafeAsync(
   const minMtimeMs = opts.minMtimeMs ?? 0;
   const dirConcurrency = 16;
   const statConcurrency = 16;
+  let activeStats = 0;
+  const statWaiters: Array<() => void> = [];
+  const withStatSlot = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (activeStats >= statConcurrency) {
+      await new Promise<void>((resolve) => statWaiters.push(resolve));
+    }
+    activeStats += 1;
+    try {
+      return await fn();
+    } finally {
+      activeStats -= 1;
+      const next = statWaiters.shift();
+      if (next) next();
+    }
+  };
   let visited = 0;
 
   const queue: Array<{ dir: string; depth: number }> = [{ dir: rootReal, depth: 0 }];
@@ -526,19 +577,23 @@ export async function walkFilesSafeAsync(
       }
     }
     if (fileChecks.length > 0) {
-      await runWithConcurrency(fileChecks, statConcurrency, async (fullPath) => {
-        try {
-          const lst = await fs.promises.lstat(fullPath);
-          if (lst.isSymbolicLink()) {
-            result.skippedSymlinks += 1;
-            return;
-          }
-          if (lst.mtimeMs < minMtimeMs) return;
-          result.files.push({ path: fullPath, size: lst.size, mtimeMs: lst.mtimeMs });
-        } catch {
-          result.skippedUnreadable += 1;
-        }
-      });
+      await Promise.all(
+        fileChecks.map((fullPath) =>
+          withStatSlot(async () => {
+            try {
+              const lst = await fs.promises.lstat(fullPath);
+              if (lst.isSymbolicLink()) {
+                result.skippedSymlinks += 1;
+                return;
+              }
+              if (lst.mtimeMs < minMtimeMs) return;
+              result.files.push({ path: fullPath, size: lst.size, mtimeMs: lst.mtimeMs });
+            } catch {
+              result.skippedUnreadable += 1;
+            }
+          })
+        )
+      );
     }
   };
 
@@ -546,6 +601,9 @@ export async function walkFilesSafeAsync(
   while (active.size > 0) {
     await Promise.race(active);
     launchMore();
+  }
+  if (qIdx < queue.length) {
+    result.truncated = true;
   }
 
   if (result.files.length > maxFiles) {
@@ -578,6 +636,7 @@ const DEFAULT_MAX_LINE_BYTES = 200_000;
 const CHUNK_BYTES = 512 * 1024;
 const LF = 0x0a;
 const CR = 0x0d;
+const B_ESCAPED_U = Buffer.from("\\u");
 
 export interface StreamJsonlStats {
   oversizedLines: number;
@@ -623,7 +682,12 @@ export async function streamJsonlBytes(
       const len = lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === CR ? lineBuf.length - 1 : lineBuf.length;
       if (len === 0) return;
       const trimmed = len === lineBuf.length ? lineBuf : lineBuf.subarray(0, len);
-      if (byteMatchers && byteMatchers.length > 0 && !bufferMatchesAny(trimmed, byteMatchers)) {
+      if (
+        byteMatchers &&
+        byteMatchers.length > 0 &&
+        trimmed.indexOf(B_ESCAPED_U) === -1 &&
+        !bufferMatchesAny(trimmed, byteMatchers)
+      ) {
         return;
       }
       if (byteFilter && !byteFilter(trimmed)) {

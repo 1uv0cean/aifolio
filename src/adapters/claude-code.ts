@@ -23,7 +23,7 @@ import {
   type WalkFileEntry,
 } from "./types.js";
 
-const PARSER_VERSION = 4;
+const PARSER_VERSION = 5;
 const SKIP_DIRS = new Set(["tool-results", "memory", "tasks", "session-env", "file-history"]);
 
 function hasValidHookEntry(entry: unknown): boolean {
@@ -58,6 +58,7 @@ function extractMcpServers(obj: unknown, signal: ToolScanSignal, seenNames: Set<
     if (seenNames.has(name)) continue;
     if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) continue;
     const rec = cfg as Record<string, unknown>;
+    if (rec.disabled === true || rec.enabled === false) continue;
     const hasEndpoint =
       (typeof rec.command === "string" && rec.command.trim().length > 0) ||
       (typeof rec.url === "string" && rec.url.trim().length > 0);
@@ -232,7 +233,8 @@ export const claudeCodeAdapter: ToolAdapter = {
     const uncached: Array<WalkFileEntry & { fp: string }> = [];
     const fpByPath = new Map<string, string>();
 
-    if (opts.cache) {
+    const cacheEnabled = opts.cache?.isEnabled() === true;
+    if (cacheEnabled) {
       await runWithConcurrency(walked.files, 16, async (entry) => {
         const fp = (await fingerprintFileHeadTail(entry.path, entry.size)) ?? "";
         fpByPath.set(entry.path, fp);
@@ -241,14 +243,16 @@ export const claudeCodeAdapter: ToolAdapter = {
 
     for (const entry of walked.files) {
       const fp = fpByPath.get(entry.path) ?? "";
-      const cached = opts.cache?.get<ClaudeCachedFile>(
-        this.id,
-        PARSER_VERSION,
-        entry.path,
-        { size: entry.size, mtimeMs: entry.mtimeMs, fp },
-        windowKey,
-        opts.nowMs
-      );
+      const cached = cacheEnabled
+        ? opts.cache?.get<ClaudeCachedFile>(
+            this.id,
+            PARSER_VERSION,
+            entry.path,
+            { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+            windowKey,
+            opts.nowMs
+          )
+        : null;
       if (cached) {
         perFileResults.push(cached);
       } else {
@@ -267,7 +271,8 @@ export const claudeCodeAdapter: ToolAdapter = {
           { size: entry.size, mtimeMs: entry.mtimeMs, fp: entry.fp },
           data,
           windowKey,
-          data.earliestFutureTsMs
+          data.earliestFutureTsMs,
+          data.latestIncludedTsMs
         );
       }
     };

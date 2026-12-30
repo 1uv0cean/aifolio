@@ -8,6 +8,7 @@ import {
   reduceSubmissionV2,
   serializeCanonicalPayload,
 } from "../src/reducer.js";
+import { buildSubmissionFromSignals } from "../src/scoring.js";
 import { ALL_TOOL_IDS, PayloadV2Schema, SubmissionV2Schema, type ToolId } from "../src/schema.js";
 
 const GOLDEN = JSON.parse(
@@ -181,5 +182,85 @@ describe("V2.1 schema, reducer, golden parity & scoring invariants (read-only)",
       const parsed = SubmissionV2Schema.safeParse(entry.data);
       expect(parsed.success, `variant '${entry.name}' must be rejected`).toBe(false);
     }
+  });
+
+  it("R5 regressions: unconditional window='all' start date & direct-only skippedUnreadable gating", () => {
+    const base = buildSyntheticDemoSubmission();
+    const claude = structuredClone(base.tools.find((t) => t.id === "claude-code")!);
+    const cursor = structuredClone(base.tools.find((t) => t.id === "cursor")!);
+    const last7 = claude.dailySessions.slice(-7);
+    const total7 = last7.reduce((s, d) => s + d.sessions, 0);
+    // Keep >=30 sessions in 7 days so composite stays eligible
+    const boosted7 = last7.map((d) => ({ date: d.date, sessions: Math.max(5, d.sessions * 5) }));
+    const boostedTotal = boosted7.reduce((s, d) => s + d.sessions, 0);
+    claude.sessions = boostedTotal;
+    claude.dailySessions = boosted7;
+    claude.observed.tasks = boostedTotal;
+    claude.observed.toolCalls = boostedTotal * 6;
+    claude.observed.editTasks = Math.round(boostedTotal * 0.6);
+    claude.observed.verifyAttemptedAfterLastEditTasks = Math.round(boostedTotal * 0.5);
+    claude.observed.verifyPassedAfterLastEditTasks = Math.round(boostedTotal * 0.45);
+    claude.observed.verifyUnknownOutcomeTasks = 0;
+    claude.observed.tokenTurns = boostedTotal;
+    claude.observed.spectrumCounts = {
+      feature: Math.round(boostedTotal * 1.5),
+      debug: Math.round(boostedTotal * 1.2),
+      testVerify: Math.round(boostedTotal * 1.2),
+      refactor: Math.round(boostedTotal * 0.8),
+      designReview: Math.round(boostedTotal * 0.8),
+      unclassified: 0,
+    };
+
+    const wideAllSub = {
+      ...base,
+      window: "all" as const,
+      windowStart: "2026-01-01",
+      tools: [claude],
+    };
+    const rPlain = reduceSubmissionV2(wideAllSub);
+    const rExcludeAbsent = reduceSubmissionV2(wideAllSub, { excludeTools: ["cursor"] });
+    const cursorUnread = structuredClone(cursor);
+    cursorUnread.coverage.skippedUnreadable = 200;
+    const rWithMetaUnread = reduceSubmissionV2({ ...wideAllSub, tools: [claude, cursorUnread] });
+
+    expect(rPlain.windowStart).toBe(boosted7[0].date);
+    expect(rExcludeAbsent.windowStart).toBe(boosted7[0].date);
+    expect(rPlain.overallScore).not.toBeNull();
+    expect(rExcludeAbsent.overallScore).toBe(rPlain.overallScore);
+    expect(rExcludeAbsent.axes.consistency.score).toBe(rPlain.axes.consistency.score);
+    expect(rExcludeAbsent.contentDigest).toBe(rPlain.contentDigest);
+    // Metadata-only unreadable count must NOT null out direct score!
+    expect(rWithMetaUnread.overallScore).toBe(rPlain.overallScore);
+    expect(rWithMetaUnread.eligibility.insufficientReason).toBe("none");
+
+    // Direct unreadable >= directSessions MUST withhold score with incomplete_direct_coverage
+    const claudeUnread = structuredClone(claude);
+    claudeUnread.coverage.skippedUnreadable = total7 * 100;
+    const rDirectUnread = reduceSubmissionV2({ ...wideAllSub, tools: [claudeUnread] });
+    expect(rDirectUnread.overallScore).toBeNull();
+    expect(rDirectUnread.eligibility.insufficientReason).toBe("incomplete_direct_coverage");
+
+    // buildSubmissionFromSignals sets window="all" windowStart to earliest direct date
+    const built = buildSubmissionFromSignals(
+      [
+        {
+          id: "claude-code",
+          telemetryLevel: "direct",
+          detected: true,
+          reasonCode: "ok",
+          sessions: boostedTotal,
+          activeDates: Object.fromEntries(boosted7.map((d) => [d.date, d.sessions])),
+          modes: ["agentic"],
+          modelTiers: { frontier: 1, balanced: 0, fast: 0, unknown: 0, unit: "turn" },
+          tokenUsage: { available: false, turns: 0, inputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 0 },
+          agentic: { tasks: 0, totalToolCalls: 0, planModeTasks: 0, subagentParentTasks: 0, childSubagentRuns: 0, editTasks: 0, verifyAttemptedAfterLastEditTasks: 0, verifyPassedAfterLastEditTasks: 0, verifyUnknownOutcomeTasks: 0 },
+          spectrum: { feature: 0, debug: 0, testVerify: 0, refactor: 0, designReview: 0, unclassified: 0 },
+          harness: { instructionFiles: 0, instructionTypes: [], customSkills: 0, mcpCategories: [], mcpRegistrations: 0, hooks: 0, plugins: 0 },
+          coverage: { truncated: false, skippedUnreadable: 0, skippedSymlinks: 0, skippedOversizedLines: 0, skippedArchives: 0, undatedRecords: 0 },
+        },
+      ],
+      { window: "all", now: new Date("2026-12-30T12:00:00.000Z"), windowEndIso: "2026-12-30" }
+    );
+    expect(built.windowStart).toBe(boosted7[0].date);
   });
 });

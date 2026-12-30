@@ -47,17 +47,17 @@ export function buildSubmissionFromSignals(
   } else if (opts.window === "365d") {
     windowStart = new Date(endMs - 364 * 86_400_000).toISOString().slice(0, 10);
   } else {
-    let earliest = new Date(endMs - 364 * 86_400_000).toISOString().slice(0, 10);
     const minAllowed = new Date(endMs - 365 * 86_400_000).toISOString().slice(0, 10);
+    let earliest: string | null = null;
     for (const s of activeSignals) {
       if (s.telemetryLevel !== "direct") continue;
       for (const d of Object.keys(s.activeDates)) {
-        if (d < earliest && d >= minAllowed && d <= windowEnd) {
+        if (d >= minAllowed && d <= windowEnd && (earliest === null || d < earliest)) {
           earliest = d;
         }
       }
     }
-    windowStart = earliest;
+    windowStart = earliest ?? windowEnd;
   }
 
   const tools: ToolSubmission[] = activeSignals.map((s) => {

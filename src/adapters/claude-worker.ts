@@ -35,6 +35,7 @@ export interface ClaudeCachedFile {
   parseErrors: number;
   undatedRecords: number;
   earliestFutureTsMs: number | null;
+  latestIncludedTsMs: number | null;
   readFailed: boolean;
 }
 
@@ -109,6 +110,7 @@ export async function parseClaudeFile(
     parseErrors: 0,
     undatedRecords: 0,
     earliestFutureTsMs: null,
+    latestIncludedTsMs: null,
     readFailed: false,
   };
   const fileMcpNames = new Set<string>();
@@ -135,6 +137,9 @@ export async function parseClaudeFile(
       // Strict event-time boundary: never credit out-of-window events!
       if (tsMs < cutoffMs || tsMs > nowMs) {
         return;
+      }
+      if (fileData.latestIncludedTsMs === null || tsMs > fileData.latestIncludedTsMs) {
+        fileData.latestIncludedTsMs = tsMs;
       }
 
       const iso = new Date(tsMs).toISOString().slice(0, 10);

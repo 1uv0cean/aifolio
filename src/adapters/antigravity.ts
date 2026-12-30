@@ -19,7 +19,7 @@ import {
   type ToolScanSignal,
 } from "./types.js";
 
-const PARSER_VERSION = 4;
+const PARSER_VERSION = 5;
 const MAX_DIRECT_CANDIDATES = 1000;
 const MAX_DIRECT_VISITED = 4000;
 
@@ -56,6 +56,7 @@ interface AgyCachedFile {
   parseErrors: number;
   undatedRecords: number;
   earliestFutureTsMs: number | null;
+  latestIncludedTsMs: number | null;
   readFailed: boolean;
 }
 
@@ -196,16 +197,19 @@ export const antigravityAdapter: ToolAdapter = {
     const windowKey = makeWindowKey(opts.cutoffMs, opts.nowMs);
     const perFileResults: AgyCachedFile[] = [];
 
+    const cacheEnabled = opts.cache?.isEnabled() === true;
     await runWithConcurrency(allFiles, opts.ioConcurrency ?? 6, async (entry) => {
-      const fp = opts.cache ? ((await fingerprintFileHeadTail(entry.path, entry.size)) ?? "") : "";
-      const cached = opts.cache?.get<AgyCachedFile>(
-        this.id,
-        PARSER_VERSION,
-        entry.path,
-        { size: entry.size, mtimeMs: entry.mtimeMs, fp },
-        windowKey,
-        opts.nowMs
-      );
+      const fp = cacheEnabled ? ((await fingerprintFileHeadTail(entry.path, entry.size)) ?? "") : "";
+      const cached = cacheEnabled
+        ? opts.cache?.get<AgyCachedFile>(
+            this.id,
+            PARSER_VERSION,
+            entry.path,
+            { size: entry.size, mtimeMs: entry.mtimeMs, fp },
+            windowKey,
+            opts.nowMs
+          )
+        : null;
       if (cached) {
         perFileResults.push(cached);
         return;
@@ -233,6 +237,7 @@ export const antigravityAdapter: ToolAdapter = {
         parseErrors: 0,
         undatedRecords: 0,
         earliestFutureTsMs: null,
+        latestIncludedTsMs: null,
         readFailed: false,
       };
 
@@ -253,6 +258,9 @@ export const antigravityAdapter: ToolAdapter = {
           }
           const tsMs = tc.ms;
           if (tsMs < opts.cutoffMs || tsMs > opts.nowMs) return;
+          if (fileData.latestIncludedTsMs === null || tsMs > fileData.latestIncludedTsMs) {
+            fileData.latestIncludedTsMs = tsMs;
+          }
 
           dates.add(new Date(tsMs).toISOString().slice(0, 10));
 
@@ -356,7 +364,8 @@ export const antigravityAdapter: ToolAdapter = {
             { size: entry.size, mtimeMs: entry.mtimeMs, fp },
             fileData,
             windowKey,
-            fileData.earliestFutureTsMs
+            fileData.earliestFutureTsMs,
+            fileData.latestIncludedTsMs
           );
         }
       }

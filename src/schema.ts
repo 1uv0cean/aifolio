@@ -612,6 +612,7 @@ export const EligibilitySchema = z.strictObject({
     "none",
     "insufficient_direct_sessions",
     "insufficient_active_days",
+    "incomplete_direct_coverage",
     "missing_required_axis",
   ]),
 });

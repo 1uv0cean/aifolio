@@ -347,11 +347,11 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
     }
   }
 
-  // For window="all" with exclusions, derive windowStart strictly from visible direct dates
-  // so hidden tools cannot shift the public start date or digest!
+  // For window="all", always derive windowStart strictly from visible direct dates
+  // so absent/metadata/hidden tools cannot shift the public start date, score, or digest.
   const visibleDailyDates = [...directDailyCounts.keys()].sort();
   const effectiveWindowStart =
-    submission.window === "all" && excludeSet.size > 0
+    submission.window === "all"
       ? (visibleDailyDates[0] ?? submission.windowEnd)
       : submission.windowStart;
 
@@ -466,14 +466,17 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
     consistencyScore !== null,
   ].filter(Boolean).length;
 
-  const discoveryIncomplete = directSessions > 0 && scanCoverage.skippedUnreadable >= directSessions;
+  const directSkippedUnreadable = directToolsList.reduce((a, t) => a + t.coverage.skippedUnreadable, 0);
+  const discoveryIncomplete = directSessions > 0 && directSkippedUnreadable >= directSessions;
 
   let insufficientReason: PayloadV2["eligibility"]["insufficientReason"] = "none";
   if (directSessions < MIN_DIRECT_SESSIONS_FOR_SCORE) {
     insufficientReason = "insufficient_direct_sessions";
   } else if (activity.activeDays < MIN_DIRECT_DAYS_FOR_SCORE) {
     insufficientReason = "insufficient_active_days";
-  } else if (availableAxesCount < 5 || discoveryIncomplete) {
+  } else if (discoveryIncomplete) {
+    insufficientReason = "incomplete_direct_coverage";
+  } else if (availableAxesCount < 5) {
     insufficientReason = "missing_required_axis";
   }
 

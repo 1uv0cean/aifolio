@@ -10,6 +10,7 @@ import { cursorAdapter } from "../src/adapters/cursor.js";
 import { geminiCliAdapter } from "../src/adapters/gemini-cli.js";
 import { opencodeAdapter } from "../src/adapters/opencode.js";
 import {
+  classifyTimestamp,
   fingerprintFileHeadTail,
   streamJsonlBytes,
   walkFilesSafe,
@@ -99,22 +100,29 @@ describe("streamJsonlBytes, walkFilesSafe, ScanCache & SQLite safety", () => {
   it("ScanCache v4 enforces exact windowKey, exact mtimeMs, content fp, future invalidation, and refuses readFailed (P1-1)", async () => {
     const home = mkTemp();
     const cache = new ScanCache({ homeDir: home, enabled: true });
+    expect(cache.isEnabled()).toBe(true);
+    expect(new ScanCache({ homeDir: home, enabled: false }).isEnabled()).toBe(false);
     const f = path.join(home, "x.jsonl");
-    cache.set("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, { readFailed: true, activeDates: [] }, "w1");
-    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1")).toBeNull();
+    cache.set("claude-code", 5, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, { readFailed: true, activeDates: [] }, "w1");
+    expect(cache.get("claude-code", 5, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1")).toBeNull();
 
-    cache.set("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, { ok: true, activeDates: ["2026-12-29"] }, "w1", 2000);
-    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1001.5, fp: "abc" }, "w1", 1500)).toBeNull(); // +1ms must MISS!
-    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "def" }, "w1", 1500)).toBeNull(); // changed fp must MISS!
-    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w2", 1500)).toBeNull(); // different window must MISS!
-    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1", 1500)).toEqual({
+    cache.set("claude-code", 5, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, { ok: true, activeDates: ["2026-12-29"] }, "w1", 2000, 1400);
+    expect(cache.get("claude-code", 5, f, { size: 10, mtimeMs: 1001.5, fp: "abc" }, "w1", 1500)).toBeNull(); // +1ms must MISS!
+    expect(cache.get("claude-code", 5, f, { size: 10, mtimeMs: 1000.5, fp: "def" }, "w1", 1500)).toBeNull(); // changed fp must MISS!
+    expect(cache.get("claude-code", 5, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w2", 1500)).toBeNull(); // different window must MISS!
+    expect(cache.get("claude-code", 5, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1", 1500)).toEqual({
       ok: true,
       activeDates: ["2026-12-29"],
     });
-    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1", 2000)).toBeNull(); // future event now eligible -> MISS & evict!
-    expect(cache.get("claude-code", 4, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1", 1500)).toBeNull(); // evicted above!
+    expect(cache.get("claude-code", 5, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1", 2000)).toBeNull(); // future event now eligible -> MISS & evict!
+    expect(cache.get("claude-code", 5, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1", 1500)).toBeNull(); // evicted above!
 
-    // Equal-size preserved-mtime replacement fingerprint MUST change!
+    // Reverse clock move: latestIncludedTsMs > nowMs MUST miss & evict!
+    cache.set("claude-code", 5, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, { ok: true, activeDates: ["2026-12-30"] }, "w1", null, 1800);
+    expect(cache.get("claude-code", 5, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1", 1500)).toBeNull();
+    expect(cache.get("claude-code", 5, f, { size: 10, mtimeMs: 1000.5, fp: "abc" }, "w1", 1900)).toBeNull();
+
+    // Equal-size preserved-mtime replacement fingerprint MUST change (small, 10 KiB middle, 20 KiB middle)!
     fs.writeFileSync(f, JSON.stringify({ type: "assistant", name: "Edit" }) + "\n");
     const st1 = fs.statSync(f);
     const fp1 = await fingerprintFileHeadTail(f, st1.size);
@@ -124,6 +132,22 @@ describe("streamJsonlBytes, walkFilesSafe, ScanCache & SQLite safety", () => {
     const fp2 = await fingerprintFileHeadTail(f, st2.size);
     expect(st2.size).toBe(st1.size);
     expect(fp2).not.toBe(fp1);
+
+    for (const totalSize of [10_240, 20_480]) {
+      const mf = path.join(home, `mid-${totalSize}.jsonl`);
+      const bufA = Buffer.alloc(totalSize, 0x61);
+      const bufB = Buffer.alloc(totalSize, 0x61);
+      bufB[Math.floor(totalSize / 2)] = 0x62;
+      fs.writeFileSync(mf, bufA);
+      const mst1 = fs.statSync(mf);
+      const mfp1 = await fingerprintFileHeadTail(mf, mst1.size);
+      fs.writeFileSync(mf, bufB);
+      fs.utimesSync(mf, mst1.atime, mst1.mtime);
+      const mst2 = fs.statSync(mf);
+      const mfp2 = await fingerprintFileHeadTail(mf, mst2.size);
+      expect(mst2.size).toBe(mst1.size);
+      expect(mfp2).not.toBe(mfp1);
+    }
   });
 
   it("walkFilesSafeAsync overlaps dir reads, bounds stat concurrency, and preserves prefix when capped (P1-2)", async () => {
@@ -379,5 +403,90 @@ describe("adapter accuracy v2.1", () => {
     );
     const agy = await antigravityAdapter.scan(baseOpts(h4));
     expect(agy.harness.mcpRegistrations).toBe(1);
+  });
+
+  it("R5 regressions: strict calendar/offset ts, byteMatchers \\u fallback, queued-dir truncation, reverse-clock Claude, disabled MCP, Codex mixed tokens & contradictory exits", async () => {
+    const nowMs = Date.UTC(2026, 11, 30, 14, 0, 0);
+    // 1) classifyTimestamp rejects impossible date & offset-less string, accepts explicit offset
+    expect(classifyTimestamp("2026-02-30T10:00:00.000Z", nowMs).kind).toBe("invalid");
+    expect(classifyTimestamp("2026-12-29T10:00:00", nowMs).kind).toBe("invalid");
+    expect(classifyTimestamp("2026-12-29T19:00:00+09:00", nowMs).kind).toBe("ok");
+
+    // 2) streamJsonlBytes bypasses byteMatchers for lines containing \u escapes
+    const dEsc = mkTemp();
+    const escFile = path.join(dEsc, "esc.jsonl");
+    fs.writeFileSync(escFile, `{"type":"turn_\\u0063ontext","val":42}\n{"type":"other"}\n`);
+    const matched: Record<string, unknown>[] = [];
+    await streamJsonlBytes(escFile, (r) => matched.push(r), { byteMatchers: [Buffer.from("turn_context")] });
+    expect(matched.length).toBe(1);
+    expect(matched[0].val).toBe(42);
+
+    // 3) walkFilesSafeAsync marks truncated=true when maxVisitedEntries leaves queued child dir
+    const dWalk = mkTemp();
+    const child = path.join(dWalk, "sub");
+    fs.mkdirSync(child, { recursive: true });
+    fs.writeFileSync(path.join(child, "a.jsonl"), "{}\n");
+    const wr = await walkFilesSafeAsync(dWalk, { maxVisitedEntries: 1, matchName: () => true });
+    expect(wr.truncated).toBe(true);
+
+    // 4) Claude disabled/enabled=false MCP skipped + reverse-clock cache miss (14:00 -> noon)
+    const hCl = mkTemp();
+    fs.mkdirSync(path.join(hCl, ".claude", "projects", "rev"), { recursive: true });
+    fs.writeFileSync(
+      path.join(hCl, ".claude.json"),
+      JSON.stringify({
+        mcpServers: {
+          off1: { command: "node", disabled: true },
+          off2: { url: "https://x.example", enabled: false },
+          live: { command: "npx" },
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(hCl, ".claude", "projects", "rev", "s.jsonl"),
+      [
+        JSON.stringify({ type: "assistant", timestamp: "2026-12-30T11:00:00.000Z", message: { id: "r1", model: "claude-sonnet-4-6", content: [{ type: "tool_use", id: "rt1", name: "Read", input: {} }] } }),
+        JSON.stringify({ type: "assistant", timestamp: "2026-12-30T13:00:00.000Z", message: { id: "r2", model: "claude-sonnet-4-6", content: [{ type: "tool_use", id: "rt2", name: "Read", input: {} }] } }),
+      ].join("\n")
+    );
+    const cacheRev = new ScanCache({ homeDir: hCl, enabled: true });
+    const twoPm = Date.UTC(2026, 11, 30, 14, 0, 0);
+    const noon = Date.UTC(2026, 11, 30, 12, 0, 0);
+    const s2pm = await claudeCodeAdapter.scan(baseOpts(hCl, { nowMs: twoPm, cache: cacheRev }));
+    cacheRev.flush();
+    expect(s2pm.harness.mcpRegistrations).toBe(1);
+    expect(s2pm.agentic.totalToolCalls).toBe(2);
+    const sNoon = await claudeCodeAdapter.scan(
+      baseOpts(hCl, { nowMs: noon, cache: new ScanCache({ homeDir: hCl, enabled: true }) })
+    );
+    expect(sNoon.agentic.totalToolCalls).toBe(1);
+
+    // 5) Codex whitespace TOML endpoint skipped, mixed total/last ignores last_token_usage, contradictory exit lines stay unknown
+    const hCx = mkTemp();
+    const cxDir = path.join(hCx, ".codex", "sessions", "2026", "12");
+    fs.mkdirSync(cxDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(hCx, ".codex", "config.toml"),
+      ['[mcp_servers.ws]', 'command = "   "', '[mcp_servers.ok]', 'url = "https://mcp.example"'].join("\n")
+    );
+    const ts = "2026-12-29T09:00:00.000Z";
+    const mkCodexExit = (fileName: string, out: string) => {
+      const lines = [
+        { type: "event_msg", timestamp: ts, payload: { type: "token_count", info: { total_token_usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 0 } } } },
+        { type: "event_msg", timestamp: ts, payload: { type: "token_count", info: { last_token_usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 0 } } } },
+        { type: "event_msg", timestamp: ts, payload: { type: "token_count", info: { total_token_usage: { input_tokens: 120, cached_input_tokens: 0, output_tokens: 0 } } } },
+        { type: "response_item", timestamp: ts, payload: { type: "function_call", call_id: "e1", name: "apply_patch", arguments: "{}" } },
+        { type: "response_item", timestamp: ts, payload: { type: "function_call", call_id: "t1", name: "shell", arguments: JSON.stringify({ command: "npm test" }) } },
+        { type: "response_item", timestamp: ts, payload: { type: "function_call_output", call_id: "t1", output: out } },
+      ];
+      fs.writeFileSync(path.join(cxDir, fileName), lines.map((x) => JSON.stringify(x)).join("\n"));
+    };
+    mkCodexExit("r1.jsonl", "exit code: 0\nexit code: 1");
+    mkCodexExit("r2.jsonl", "exit code: 1\nexit code: 0");
+    const cx = await codexAdapter.scan(baseOpts(hCx));
+    expect(cx.harness.mcpRegistrations).toBe(1);
+    expect(cx.tokenUsage.inputTokens).toBe(240); // 120 per file, NOT 130!
+    expect(cx.agentic.verifyPassedAfterLastEditTasks).toBe(0);
+    expect(cx.agentic.verifyUnknownOutcomeTasks).toBe(2);
   });
 });
