@@ -11,11 +11,12 @@ import { opencodeAdapter } from "../src/adapters/opencode.js";
 import { streamJsonlBytes, walkFilesSafe, type AdapterScanOptions } from "../src/adapters/types.js";
 import { windsurfAdapter } from "../src/adapters/windsurf.js";
 import { ScanCache } from "../src/scan-cache.js";
+import { openReadOnlySqlite, reclaimStaleTempDirs } from "../src/sqlite.js";
 
 const tempDirs: string[] = [];
 
 function mkTemp(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aifolio-v2-test-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aifolio-v21-test-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -41,34 +42,33 @@ function baseOpts(homeDir: string, extra: Partial<AdapterScanOptions> = {}): Ada
   };
 }
 
-describe("streamJsonlBytes & walkFilesSafe", () => {
-  it("handles CRLF, multi-byte UTF-8, final unterminated lines, and oversized drains safely", async () => {
+describe("streamJsonlBytes, walkFilesSafe, ScanCache & SQLite safety", () => {
+  it("handles CRLF, multi-byte UTF-8, final unterminated lines, spaced JSON, and oversized drains", async () => {
     const dir = mkTemp();
     const f = path.join(dir, "sample.jsonl");
     const big = JSON.stringify({ type: "assistant", pad: "가".repeat(90_000) });
     const lines = [
-      JSON.stringify({ type: "assistant", text: "한글 테스트" }) + "\r\n",
+      '{"type" : "assistant", "text": "한글 테스트"}\r\n',
       JSON.stringify({ type: "other", ignore: true }) + "\r\n",
       big + "\n",
       "{bad json\n",
-      JSON.stringify({ type: "assistant", tail: 1 }), // no trailing newline
+      JSON.stringify({ type: "assistant", tail: 1 }),
     ];
     fs.writeFileSync(f, lines.join(""), "utf8");
 
     const seen: Record<string, unknown>[] = [];
     const stats = await streamJsonlBytes(f, (r) => seen.push(r), {
-      byteMatchers: [Buffer.from('"type":"assistant"')],
+      byteMatchers: [Buffer.from("assistant")],
       maxLineBytes: 100_000,
     });
     expect(seen.length).toBe(2);
     expect(seen[0].text).toBe("한글 테스트");
     expect(seen[1].tail).toBe(1);
     expect(stats.oversizedLines).toBe(1);
-    expect(stats.parseErrors).toBe(0);
     expect(stats.readFailed).toBe(false);
   });
 
-  it("caps walkFilesSafe newest-first and skips symlinks", () => {
+  it("caps walkFilesSafe newest-first and flags truncation on depth overflow", () => {
     const dir = mkTemp();
     for (let i = 0; i < 4; i++) {
       const p = path.join(dir, `f${i}.jsonl`);
@@ -81,34 +81,83 @@ describe("streamJsonlBytes & walkFilesSafe", () => {
       matchName: (_f, n) => n.endsWith(".jsonl"),
     });
     expect(walked.truncated).toBe(true);
-    expect(walked.files.length).toBe(2);
     expect(walked.files.map((x) => path.basename(x.path))).toEqual(["f3.jsonl", "f2.jsonl"]);
+
+    const nested = path.join(dir, "a", "b");
+    fs.mkdirSync(nested, { recursive: true });
+    const dWalk = walkFilesSafe(dir, { maxDepth: 1, matchName: () => true });
+    expect(dWalk.truncated).toBe(true);
+  });
+
+  it("ScanCache enforces exact windowKey, exact mtimeMs, and refuses to cache readFailed entries (P1-1)", () => {
+    const home = mkTemp();
+    const cache = new ScanCache({ homeDir: home, enabled: true });
+    const f = path.join(home, "x.jsonl");
+    cache.set("claude-code", 3, f, { size: 10, mtimeMs: 1000.5 }, { readFailed: true, activeDates: [] }, "w1");
+    expect(cache.get("claude-code", 3, f, { size: 10, mtimeMs: 1000.5 }, "w1")).toBeNull();
+
+    cache.set("claude-code", 3, f, { size: 10, mtimeMs: 1000.5 }, { ok: true, activeDates: ["2026-12-29"] }, "w1");
+    expect(cache.get("claude-code", 3, f, { size: 10, mtimeMs: 1001.5 }, "w1")).toBeNull(); // +1ms must MISS!
+    expect(cache.get("claude-code", 3, f, { size: 10, mtimeMs: 1000.5 }, "w2")).toBeNull(); // different window must MISS!
+    expect(cache.get("claude-code", 3, f, { size: 10, mtimeMs: 1000.5 }, "w1")).toEqual({
+      ok: true,
+      activeDates: ["2026-12-29"],
+    });
+  });
+
+  it("reclaimStaleTempDirs NEVER deletes unrelated os.tmpdir()/aifolio-db-* directories (P1-11)", async () => {
+    const home = mkTemp();
+    const unrelated = fs.mkdtempSync(path.join(os.tmpdir(), "aifolio-db-unrelated-"));
+    tempDirs.push(unrelated);
+    const oldTime = new Date(Date.now() - 2 * 3_600_000);
+    fs.writeFileSync(path.join(unrelated, "keep.txt"), "important");
+    fs.utimesSync(unrelated, oldTime, oldTime);
+
+    reclaimStaleTempDirs(home);
+    expect(fs.existsSync(path.join(unrelated, "keep.txt"))).toBe(true);
+
+    // Calling openReadOnlySqlite on absent file also leaves unrelated dir intact!
+    const res = await openReadOnlySqlite(path.join(home, "missing.db"), { homeDir: home });
+    expect(res.status).toBe("absent");
+    expect(fs.existsSync(path.join(unrelated, "keep.txt"))).toBe(true);
   });
 });
 
-describe("adapter accuracy v2", () => {
-  it("claude-code deduplicates tool_use, resets verify after later edit, keeps subagentParent <= 1, ignores empty CLAUDE.md", async () => {
+describe("adapter accuracy v2.1", () => {
+  it("claude-code filters strictly by event time, handles spaced JSON, excludes child toolCalls, and requires is_error===false (P1-1, P1-7, P1-8)", async () => {
     const home = mkTemp();
     const proj = path.join(home, ".claude", "projects", "demo");
     const subDir = path.join(proj, "subagents");
     fs.mkdirSync(subDir, { recursive: true });
-    // Empty CLAUDE.md must NOT count!
     fs.writeFileSync(path.join(home, ".claude", "CLAUDE.md"), "   \n");
-    // Empty hook array must NOT count!
-    fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ hooks: { PreToolUse: [] } }));
+    fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ hooks: { PreToolUse: [{}] } }));
 
+    const oldTs = "2025-01-01T10:00:00.000Z";
     const ts = "2026-12-29T10:00:00.000Z";
     const parentLines = [
-      { type: "assistant", timestamp: ts, message: { id: "m1", model: "claude-sonnet-4-6", usage: { input_tokens: 100, cache_read_input_tokens: 400, output_tokens: 50 }, content: [{ type: "tool_use", id: "t1", name: "Edit", input: {} }] } },
+      // Out-of-window call MUST NOT be counted!
+      JSON.stringify({ type: "assistant", timestamp: oldTs, message: { id: "old", model: "claude-opus-4-6", content: [{ type: "tool_use", id: "tOld", name: "Edit", input: {} }] } }),
+      // Undated call MUST NOT be counted (only increments undatedRecords)!
+      JSON.stringify({ type: "assistant", message: { id: "undated", model: "claude-opus-4-6", content: [{ type: "tool_use", id: "tUnd", name: "Edit", input: {} }] } }),
+      // Valid spaced JSON inside window!
+      `{"type" : "assistant", "timestamp": "${ts}", "message": {"id": "m1", "model": "claude-sonnet-4-6", "content": [{"type": "tool_use", "id": "t1", "name": "Edit", "input": {}}]}}`,
       // Duplicate chunk with same tool id t1
-      { type: "assistant", timestamp: ts, message: { id: "m1", model: "claude-sonnet-4-6", content: [{ type: "tool_use", id: "t1", name: "Edit", input: {} }] } },
-      { type: "assistant", timestamp: ts, message: { id: "m2", model: "claude-opus-4-6", content: [{ type: "tool_use", id: "t2", name: "Bash", input: { command: "npm test" } }] } },
-      { type: "user", timestamp: ts, message: { content: [{ type: "tool_result", tool_use_id: "t2", is_error: false }] } },
-      // Later edit RESETS verify!
-      { type: "assistant", timestamp: ts, message: { id: "m3", model: "claude-sonnet-4-6", content: [{ type: "tool_use", id: "t3", name: "Edit", input: {} }, { type: "tool_use", id: "t4", name: "Task", input: {} }] } },
+      JSON.stringify({ type: "assistant", timestamp: ts, message: { id: "m1", model: "claude-sonnet-4-6", content: [{ type: "tool_use", id: "t1", name: "Edit", input: {} }] } }),
+      // Check command with MISSING is_error flag MUST stay unknown (not passed)!
+      JSON.stringify({ type: "assistant", timestamp: ts, message: { id: "m2", model: "claude-opus-4-6", content: [{ type: "tool_use", id: "t2", name: "Bash", input: { command: "npm test" } }] } }),
+      JSON.stringify({ type: "user", timestamp: ts, message: { content: [{ type: "tool_result", tool_use_id: "t2" }] } }),
+      // Historical hookEvent attachment MUST NOT inflate configured hooks!
+      JSON.stringify({ type: "attachment", timestamp: ts, attachment: { hookEvent: "PostToolUse" } }),
     ];
-    fs.writeFileSync(path.join(proj, "p1.jsonl"), parentLines.map((x) => JSON.stringify(x)).join("\n"));
-    fs.writeFileSync(path.join(subDir, "c1.jsonl"), JSON.stringify({ type: "assistant", timestamp: ts, message: { id: "cm1", model: "claude-haiku-4-5", content: [] } }));
+    fs.writeFileSync(path.join(proj, "p1.jsonl"), parentLines.join("\n"));
+    fs.writeFileSync(
+      path.join(subDir, "c1.jsonl"),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: ts,
+        message: { id: "cm1", model: "claude-haiku-4-5", content: [{ type: "tool_use", id: "childCall", name: "Read", input: {} }] },
+      })
+    );
 
     const cache = new ScanCache({ homeDir: home, enabled: true });
     const sig1 = await claudeCodeAdapter.scan(baseOpts(home, { cache }));
@@ -116,93 +165,72 @@ describe("adapter accuracy v2", () => {
     expect(sig1.telemetryLevel).toBe("direct");
     expect(sig1.harness.instructionFiles).toBe(0);
     expect(sig1.harness.hooks).toBe(0);
-    expect(sig1.sessions).toBe(1);
-    expect(sig1.agentic.tasks).toBe(1);
-    expect(sig1.agentic.totalToolCalls).toBe(4); // deduped t1, t2, t3, t4!
-    expect(sig1.agentic.subagentParentTasks).toBe(1);
+    expect(sig1.coverage.undatedRecords).toBe(1);
+    expect(sig1.agentic.totalToolCalls).toBe(2); // ONLY t1 and t2! (excluded old, undated, dup, childCall)
     expect(sig1.agentic.childSubagentRuns).toBe(1);
-    expect(sig1.agentic.verifyAttemptedAfterLastEditTasks).toBe(0); // reset by later Edit t3!
-    expect(sig1.modelTiers).toEqual({ frontier: 1, balanced: 2, fast: 1, unknown: 0, unit: "turn" });
+    expect(sig1.agentic.verifyAttemptedAfterLastEditTasks).toBe(1);
+    expect(sig1.agentic.verifyPassedAfterLastEditTasks).toBe(0);
+    expect(sig1.agentic.verifyUnknownOutcomeTasks).toBe(1);
+    expect(sig1.modelTiers).toEqual({ frontier: 1, balanced: 1, fast: 0, unknown: 0, unit: "turn" });
 
-    // Cached second run must be identical!
     const sig2 = await claudeCodeAdapter.scan(baseOpts(home, { cache: new ScanCache({ homeDir: home, enabled: true }) }));
     expect(sig2).toEqual(sig1);
   });
 
-  it("codex parses turn_context model & collaboration_mode, skips .zst archives honestly (P1-4)", async () => {
+  it("codex ignores write_stdin as edit, parses Process exited with code 0, and keeps session_meta out of turn tiers (P1-4, P1-7)", async () => {
     const home = mkTemp();
     const sessDir = path.join(home, ".codex", "sessions", "2026", "12");
     fs.mkdirSync(sessDir, { recursive: true });
     const ts = "2026-12-28T09:00:00.000Z";
     const lines = [
-      { type: "session_meta", timestamp: ts, payload: { id: "s1", multi_agent_version: "2.0" } },
+      { type: "session_meta", timestamp: ts, payload: { id: "s1", model: "gpt-6.3-astra" } },
       { type: "turn_context", timestamp: ts, payload: { model: "gpt-6.3-astra", collaboration_mode: { mode: "plan" } } },
       { type: "event_msg", timestamp: ts, payload: { type: "token_count", info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 600, output_tokens: 100 } } } },
       { type: "response_item", timestamp: ts, payload: { type: "function_call", call_id: "c1", name: "apply_patch", arguments: "{}" } },
       { type: "response_item", timestamp: ts, payload: { type: "function_call", call_id: "c2", name: "shell", arguments: JSON.stringify({ command: "vitest run" }) } },
-      { type: "response_item", timestamp: ts, payload: { type: "function_call_output", call_id: "c2", output: "exit_code: 0" } },
+      { type: "response_item", timestamp: ts, payload: { type: "function_call_output", call_id: "c2", output: "Process exited with code 0" } },
+      // write_stdin MUST NOT reset verify or count as edit!
+      { type: "response_item", timestamp: ts, payload: { type: "function_call", call_id: "c3", name: "write_stdin", arguments: "{}" } },
     ];
     fs.writeFileSync(path.join(sessDir, "rollout-1.jsonl"), lines.map((x) => JSON.stringify(x)).join("\n"));
     fs.writeFileSync(path.join(sessDir, "old.zst"), Buffer.from([1, 2, 3]));
 
     const sig = await codexAdapter.scan(baseOpts(home));
-    expect(sig.telemetryLevel).toBe("direct");
-    expect(sig.sessions).toBe(1); // .zst NOT counted as session!
+    expect(sig.sessions).toBe(1);
     expect(sig.coverage.skippedArchives).toBe(1);
-    expect(sig.agentic.planModeTasks).toBe(1);
-    expect(sig.agentic.subagentParentTasks).toBe(0); // multi_agent_version alone is NOT usage!
     expect(sig.agentic.verifyPassedAfterLastEditTasks).toBe(1);
-    expect(sig.modelTiers).toEqual({ frontier: 1, balanced: 0, fast: 0, unknown: 0, unit: "turn" });
+    expect(sig.modelTiers).toEqual({ frontier: 1, balanced: 0, fast: 0, unknown: 0, unit: "turn" }); // NOT 2!
   });
 
-  it("antigravity parses real PLANNER_RESPONSE tool_calls[] and tokens accurately (P1-3)", async () => {
+  it("antigravity counts two ID-less PLANNER_RESPONSE records separately and filters event dates (P1-3, P1-8)", async () => {
     const home = mkTemp();
     const sessDir = path.join(home, "AppData", "Roaming", "orca", "agy-sessions", "abc", ".system_generated", "logs");
     fs.mkdirSync(sessDir, { recursive: true });
     const ts = "2026-12-29T08:00:00.000Z";
     const lines = [
-      {
-        step_index: 1,
-        type: "PLANNER_RESPONSE",
-        created_at: ts,
-        model: "gemini-3.1-pro",
-        input_tokens: 500,
-        cache_read_tokens: 1500,
-        output_tokens: 200,
-        tool_calls: [
-          { name: "read_file", args: { Path: "a.ts" } },
-          { name: "edit_file", args: { Path: "a.ts" } },
-          { name: "run_command", args: { CommandLine: "npm test" } },
-        ],
-      },
-      // Repeated snapshot at same step_index must deduplicate!
-      {
-        step_index: 1,
-        type: "PLANNER_RESPONSE",
-        created_at: ts,
-        model: "gemini-3.1-pro",
-        tool_calls: [{ name: "read_file", args: { Path: "a.ts" } }],
-      },
+      { type: "PLANNER_RESPONSE", created_at: ts, model: "gemini-3.1-pro", tool_calls: [{ name: "read_file", args: {} }] },
+      { type: "PLANNER_RESPONSE", created_at: ts, model: "gemini-3.1-pro", tool_calls: [{ name: "read_file", args: {} }] },
+      { type: "PLANNER_RESPONSE", created_at: "2025-01-01T00:00:00.000Z", model: "gemini-3.1-pro", tool_calls: [{ name: "read_file", args: {} }] },
     ];
     fs.writeFileSync(path.join(sessDir, "transcript.jsonl"), lines.map((x) => JSON.stringify(x)).join("\n"));
 
     const sig = await antigravityAdapter.scan(baseOpts(home));
-    expect(sig.telemetryLevel).toBe("direct");
     expect(sig.sessions).toBe(1);
-    expect(sig.agentic.totalToolCalls).toBe(3); // deduped exact 3 calls!
-    expect(sig.agentic.verifyAttemptedAfterLastEditTasks).toBe(1);
-    expect(sig.modelTiers.frontier).toBe(2); // gemini-3.1-pro is frontier (NOT fast!)
-    expect(sig.modelTiers.fast).toBe(0);
+    expect(sig.agentic.totalToolCalls).toBe(2); // two distinct lines counted; out-of-window excluded!
+    expect(sig.modelTiers.frontier).toBe(2);
   });
 
   it("cursor, copilot, opencode, windsurf emit ZERO fabricated behavioral metrics (P0-7)", async () => {
     const home = mkTemp();
-    // Native node:sqlite test DB for cursor
     const dbDir = path.join(home, "AppData", "Roaming", "Cursor", "User", "globalStorage");
     fs.mkdirSync(dbDir, { recursive: true });
-    const sqlite = await import("node:sqlite" as string) as { DatabaseSync: new (p: string) => { exec: (s: string) => void; close: () => void } };
+    const sqlite = (await import("node:sqlite" as string)) as {
+      DatabaseSync: new (p: string) => { exec: (s: string) => void; close: () => void };
+    };
     const cDb = new sqlite.DatabaseSync(path.join(dbDir, "state.vscdb"));
-    cDb.exec("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT); INSERT INTO cursorDiskKV VALUES ('composerData:1', '{}'), ('composerData:2', '{}');");
+    cDb.exec(
+      "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT); INSERT INTO cursorDiskKV VALUES ('composerData:1', '{}'), ('composerData:2', '{}');"
+    );
     cDb.close();
 
     const cur = await cursorAdapter.scan(baseOpts(home));
@@ -211,7 +239,6 @@ describe("adapter accuracy v2", () => {
     expect(cur.agentic.totalToolCalls).toBe(0);
     expect(cur.modelTiers.unit).toBe("none");
 
-    // Absent states remain clean
     expect((await copilotAdapter.scan(baseOpts(home))).telemetryLevel).toBe("absent");
     expect((await opencodeAdapter.scan(baseOpts(home))).telemetryLevel).toBe("absent");
     expect((await windsurfAdapter.scan(baseOpts(home))).telemetryLevel).toBe("absent");

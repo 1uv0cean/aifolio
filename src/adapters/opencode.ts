@@ -46,10 +46,14 @@ export const opencodeAdapter: ToolAdapter = {
 
     const dbPath = dbCandidates.find((p) => fs.existsSync(p));
     let anyDbError = false;
+    let unsupportedRuntime = false;
 
     if (dbPath) {
-      const opened = await openReadOnlySqlite(dbPath);
-      if (opened.status === "locked" || opened.status === "unsupported_wal" || opened.status === "error") {
+      const opened = await openReadOnlySqlite(dbPath, { homeDir: opts.homeDir });
+      if (opened.status === "unsupported_runtime") {
+        unsupportedRuntime = true;
+        signal.coverage.skippedUnreadable += 1;
+      } else if (opened.status === "locked" || opened.status === "unsupported_wal" || opened.status === "error") {
         anyDbError = true;
         signal.coverage.skippedUnreadable += 1;
       } else if (opened.db) {
@@ -89,6 +93,10 @@ export const opencodeAdapter: ToolAdapter = {
       signal.telemetryLevel = "metadata_only";
       signal.reasonCode = "metadata_only_sqlite";
       addUnique(signal.modes, "agentic");
+    } else if (unsupportedRuntime) {
+      signal.detected = true;
+      signal.telemetryLevel = "config_only";
+      signal.reasonCode = "unsupported_runtime";
     } else if (anyDbError) {
       signal.detected = true;
       signal.telemetryLevel = "config_only";

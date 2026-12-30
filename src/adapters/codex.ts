@@ -7,28 +7,41 @@ import {
   createEmptySignal,
   getTimestampMs,
   isNonEmptyRegularFile,
+  makeWindowKey,
   runWithConcurrency,
+  statRegularFile,
   streamJsonlBytes,
-  walkFilesSafe,
+  walkFilesSafeAsync,
   type AdapterScanOptions,
   type ToolAdapter,
   type ToolScanSignal,
 } from "./types.js";
 
-const PARSER_VERSION = 2;
+const PARSER_VERSION = 3;
 
 const BYTE_MATCHERS = [
-  Buffer.from('"session_meta"'),
-  Buffer.from('"turn_context"'),
-  Buffer.from('"token_count"'),
-  Buffer.from('"collaboration_mode"'),
-  Buffer.from('"function_call"'),
-  Buffer.from('"custom_tool_call"'),
-  Buffer.from('"local_shell_call"'),
-  Buffer.from('"function_call_output"'),
-  Buffer.from('"custom_tool_call_output"'),
-  Buffer.from('"task_started"'),
+  Buffer.from("session_meta"),
+  Buffer.from("turn_context"),
+  Buffer.from("token_count"),
+  Buffer.from("collaboration_mode"),
+  Buffer.from("function_call"),
+  Buffer.from("custom_tool_call"),
+  Buffer.from("local_shell_call"),
+  Buffer.from("task_started"),
 ];
+
+const EXACT_EDIT_TOOLS = new Set([
+  "apply_patch",
+  "edit_file",
+  "write_file",
+  "write_to_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "create_file",
+  "edit",
+  "write",
+  "patch",
+]);
 
 interface CodexCachedFile {
   activeDates: string[];
@@ -45,6 +58,7 @@ interface CodexCachedFile {
   cacheReadTokens: number;
   outputTokens: number;
   tiers: { frontier: number; balanced: number; fast: number; unknown: number };
+  sessionMetaTier: "frontier" | "balanced" | "fast" | "unknown" | null;
   spectrum: {
     feature: number;
     debug: number;
@@ -55,6 +69,7 @@ interface CodexCachedFile {
   };
   sawPatchOrTool: boolean;
   oversizedLines: number;
+  parseErrors: number;
   undatedRecords: number;
   readFailed: boolean;
 }
@@ -103,7 +118,7 @@ export const codexAdapter: ToolAdapter = {
       checkInst(path.join(projDir, "AGENTS.md"));
     }
 
-    const walked = walkFilesSafe(sessionsDir, {
+    const walked = await walkFilesSafeAsync(sessionsDir, {
       maxDepth: 5,
       maxFiles: 1500,
       maxVisitedEntries: 15_000,
@@ -116,15 +131,15 @@ export const codexAdapter: ToolAdapter = {
 
     const jsonlFiles = walked.files.filter((f) => f.path.endsWith(".jsonl"));
     const zstCount = walked.files.length - jsonlFiles.length;
-    // Never fabricate balanced tiers or task counts from unparsed .zst archives!
     signal.coverage.skippedArchives += zstCount;
 
     if (walked.files.length === 0 && !fs.existsSync(codexDir)) return signal;
 
+    const windowKey = makeWindowKey(opts.cutoffMs, opts.nowMs);
     const perFileResults: CodexCachedFile[] = [];
 
     await runWithConcurrency(jsonlFiles, opts.ioConcurrency ?? 6, async (entry) => {
-      const cached = opts.cache?.get<CodexCachedFile>(this.id, PARSER_VERSION, entry.path, entry);
+      const cached = opts.cache?.get<CodexCachedFile>(this.id, PARSER_VERSION, entry.path, entry, windowKey);
       if (cached) {
         perFileResults.push(cached);
         return;
@@ -137,6 +152,7 @@ export const codexAdapter: ToolAdapter = {
       let prevTotalInput = 0;
       let prevTotalCached = 0;
       let prevTotalOutput = 0;
+      let turnContextCount = 0;
 
       const fileData: CodexCachedFile = {
         activeDates: [],
@@ -153,9 +169,11 @@ export const codexAdapter: ToolAdapter = {
         cacheReadTokens: 0,
         outputTokens: 0,
         tiers: { frontier: 0, balanced: 0, fast: 0, unknown: 0 },
+        sessionMetaTier: null,
         spectrum: { feature: 0, debug: 0, testVerify: 0, refactor: 0, designReview: 0, unclassified: 0 },
         sawPatchOrTool: false,
         oversizedLines: 0,
+        parseErrors: 0,
         undatedRecords: 0,
         readFailed: false,
       };
@@ -163,28 +181,47 @@ export const codexAdapter: ToolAdapter = {
       const stats = await streamJsonlBytes(
         entry.path,
         (rec) => {
-          const tsMs = getTimestampMs(rec.timestamp, opts.nowMs);
-          if (tsMs !== null) {
-            dates.add(new Date(tsMs).toISOString().slice(0, 10));
-          } else {
-            fileData.undatedRecords += 1;
-          }
-
           const type = typeof rec.type === "string" ? rec.type : "";
           const payload = (rec.payload && typeof rec.payload === "object"
             ? rec.payload
             : {}) as Record<string, unknown>;
+          const tsMs = getTimestampMs(rec.timestamp, opts.nowMs);
 
           if (type === "session_meta") {
-            fileData.hasActivity = true;
+            // Metadata model is stored only as fallback — never added into turn_context tier counts!
             if (typeof payload.model === "string") {
-              fileData.tiers[classifyModelTier(payload.model)] += 1;
+              fileData.sessionMetaTier = classifyModelTier(payload.model);
             }
             return;
           }
 
+          if (tsMs === null) {
+            fileData.undatedRecords += 1;
+            return;
+          }
+
+          // Update cumulative token baseline from pre-window records without counting them!
+          if (tsMs < opts.cutoffMs) {
+            if (type === "event_msg" && payload.type === "token_count" && payload.info && typeof payload.info === "object") {
+              const info = payload.info as Record<string, unknown>;
+              if (info.total_token_usage && typeof info.total_token_usage === "object") {
+                const tu = info.total_token_usage as Record<string, unknown>;
+                prevTotalInput = Number(tu.input_tokens) || prevTotalInput;
+                prevTotalCached = Number(tu.cached_input_tokens) || prevTotalCached;
+                prevTotalOutput = Number(tu.output_tokens) || prevTotalOutput;
+              }
+            }
+            return;
+          }
+
+          if (tsMs > opts.nowMs) return;
+
+          const iso = new Date(tsMs).toISOString().slice(0, 10);
+
           if (type === "turn_context") {
+            turnContextCount += 1;
             fileData.hasActivity = true;
+            dates.add(iso);
             if (typeof payload.model === "string") {
               fileData.tiers[classifyModelTier(payload.model)] += 1;
             }
@@ -199,13 +236,13 @@ export const codexAdapter: ToolAdapter = {
           }
 
           if (type === "event_msg") {
-            fileData.hasActivity = true;
             const evType = typeof payload.type === "string" ? payload.type : "";
             if (
               typeof payload.collaboration_mode_kind === "string" &&
               /plan/i.test(payload.collaboration_mode_kind)
             ) {
               fileData.usedPlan = true;
+              dates.add(iso);
             }
             if (evType === "token_count" && payload.info && typeof payload.info === "object") {
               const info = payload.info as Record<string, unknown>;
@@ -214,7 +251,6 @@ export const codexAdapter: ToolAdapter = {
                 const totalIn = Number(tu.input_tokens) || 0;
                 const totalCached = Number(tu.cached_input_tokens) || 0;
                 const totalOut = Number(tu.output_tokens) || 0;
-                // Handle counter resets safely using ordered deltas.
                 const deltaIn = totalIn >= prevTotalInput ? totalIn - prevTotalInput : totalIn;
                 const deltaCached = totalCached >= prevTotalCached ? totalCached - prevTotalCached : totalCached;
                 const deltaOut = totalOut >= prevTotalOutput ? totalOut - prevTotalOutput : totalOut;
@@ -223,6 +259,8 @@ export const codexAdapter: ToolAdapter = {
                 prevTotalOutput = totalOut;
                 if (deltaIn + deltaOut > 0) {
                   const clampedCached = Math.min(deltaCached, deltaIn);
+                  fileData.hasActivity = true;
+                  dates.add(iso);
                   fileData.tokenTurns += 1;
                   fileData.inputTokens += Math.max(0, deltaIn - clampedCached);
                   fileData.cacheReadTokens += clampedCached;
@@ -234,6 +272,8 @@ export const codexAdapter: ToolAdapter = {
                 const cached = Math.min(Number(lu.cached_input_tokens) || 0, inp);
                 const out = Number(lu.output_tokens) || 0;
                 if (inp + out > 0) {
+                  fileData.hasActivity = true;
+                  dates.add(iso);
                   fileData.tokenTurns += 1;
                   fileData.inputTokens += Math.max(0, inp - cached);
                   fileData.cacheReadTokens += cached;
@@ -250,9 +290,11 @@ export const codexAdapter: ToolAdapter = {
               const callId = typeof payload.call_id === "string" ? payload.call_id : "";
               if (callId && verifyCalls.has(callId)) {
                 const outStr = typeof payload.output === "string" ? payload.output : "";
-                if (/exit(?:ed|_code)?["']?\s*[:=]\s*0\b/i.test(outStr)) {
+                if (/(?:process\s+exited\s+with\s+code\s+|exit(?:ed|_code)?["']?\s*[:=]\s*)0\b/i.test(outStr)) {
                   verifyCalls.set(callId, "passed");
-                } else if (/exit(?:ed|_code)?["']?\s*[:=]\s*[1-9]\d*/i.test(outStr)) {
+                } else if (
+                  /(?:process\s+exited\s+with\s+code\s+|exit(?:ed|_code)?["']?\s*[:=]\s*)[1-9]\d*\b/i.test(outStr)
+                ) {
                   verifyCalls.set(callId, "failed");
                 }
               }
@@ -260,26 +302,27 @@ export const codexAdapter: ToolAdapter = {
             }
 
             if (pType === "function_call" || pType === "custom_tool_call" || pType === "local_shell_call") {
-              fileData.hasActivity = true;
               const callId = typeof payload.call_id === "string" ? payload.call_id : "";
               if (callId) {
                 if (seenCallIds.has(callId)) return;
                 seenCallIds.add(callId);
               }
+              fileData.hasActivity = true;
+              dates.add(iso);
               fileData.toolCalls += 1;
               fileData.sawPatchOrTool = true;
               const name = typeof payload.name === "string" ? payload.name.toLowerCase() : "";
-              if (/spawn_agent|invoke_subagent|subagent|collab/.test(name)) {
+              if (/^(?:spawn_agent|invoke_subagent|subagent)$/.test(name)) {
                 fileData.usedSubagent = true;
                 fileData.spectrum.designReview += 1;
-              } else if (/apply_patch|patch|edit|write/.test(name)) {
+              } else if (EXACT_EDIT_TOOLS.has(name)) {
                 fileData.usedEdit = true;
                 fileData.verifyAttemptedAfterLastEdit = false;
                 fileData.verifyPassedAfterLastEdit = false;
                 fileData.verifyUnknownAfterLastEdit = false;
                 lastVerifyCallId = null;
                 fileData.spectrum.feature += 1;
-              } else if (/shell|exec|bash|command/.test(name)) {
+              } else if (/^(?:shell|shell_command|exec_command|exec|bash|command|local_shell)$/.test(name)) {
                 let rawCmd = "";
                 if (typeof payload.arguments === "string") {
                   try {
@@ -329,11 +372,19 @@ export const codexAdapter: ToolAdapter = {
         }
       }
 
+      // Substantive activity check (session_meta alone does NOT count as active session).
+      fileData.hasActivity = fileData.toolCalls > 0 || fileData.tokenTurns > 0 || turnContextCount > 0;
       fileData.activeDates = [...dates].sort();
       fileData.oversizedLines = stats.oversizedLines;
+      fileData.parseErrors = stats.parseErrors;
       fileData.readFailed = stats.readFailed;
 
-      opts.cache?.set(this.id, PARSER_VERSION, entry.path, entry, fileData);
+      if (!fileData.readFailed) {
+        const after = statRegularFile(entry.path);
+        if (after && after.size === entry.size && after.mtimeMs === entry.mtimeMs) {
+          opts.cache?.set(this.id, PARSER_VERSION, entry.path, entry, fileData, windowKey);
+        }
+      }
       perFileResults.push(fileData);
     });
 
@@ -342,6 +393,8 @@ export const codexAdapter: ToolAdapter = {
     let sawPatchOrTool = false;
     let sawSubagent = false;
     let sawPlan = false;
+    let anyTurnTier = false;
+    const sessionMetaFallback = { frontier: 0, balanced: 0, fast: 0, unknown: 0 };
 
     for (const f of perFileResults) {
       signal.coverage.skippedOversizedLines += f.oversizedLines;
@@ -373,10 +426,16 @@ export const codexAdapter: ToolAdapter = {
       }
       if (f.sawPatchOrTool) sawPatchOrTool = true;
 
-      signal.modelTiers.frontier += f.tiers.frontier;
-      signal.modelTiers.balanced += f.tiers.balanced;
-      signal.modelTiers.fast += f.tiers.fast;
-      signal.modelTiers.unknown += f.tiers.unknown;
+      const fileTurnTiers = f.tiers.frontier + f.tiers.balanced + f.tiers.fast + f.tiers.unknown;
+      if (fileTurnTiers > 0) {
+        anyTurnTier = true;
+        signal.modelTiers.frontier += f.tiers.frontier;
+        signal.modelTiers.balanced += f.tiers.balanced;
+        signal.modelTiers.fast += f.tiers.fast;
+        signal.modelTiers.unknown += f.tiers.unknown;
+      } else if (f.sessionMetaTier) {
+        sessionMetaFallback[f.sessionMetaTier] += 1;
+      }
 
       if (f.tokenTurns > 0) {
         signal.tokenUsage.available = true;
@@ -398,7 +457,24 @@ export const codexAdapter: ToolAdapter = {
       signal.detected = true;
       signal.telemetryLevel = "direct";
       signal.reasonCode = zstCount > 0 || signal.coverage.truncated ? "partial_scan" : "ok";
-      signal.modelTiers.unit = "turn";
+      if (anyTurnTier) {
+        signal.modelTiers.unit = "turn";
+      } else {
+        const fbTotal =
+          sessionMetaFallback.frontier +
+          sessionMetaFallback.balanced +
+          sessionMetaFallback.fast +
+          sessionMetaFallback.unknown;
+        if (fbTotal > 0) {
+          signal.modelTiers.frontier = sessionMetaFallback.frontier;
+          signal.modelTiers.balanced = sessionMetaFallback.balanced;
+          signal.modelTiers.fast = sessionMetaFallback.fast;
+          signal.modelTiers.unknown = sessionMetaFallback.unknown;
+          signal.modelTiers.unit = "session";
+        } else {
+          signal.modelTiers.unit = "none";
+        }
+      }
       if (sawPatchOrTool) addUnique(signal.modes, "patch");
       if (sawPlan) addUnique(signal.modes, "plan");
       if (sawSubagent) addUnique(signal.modes, "multi_agent");

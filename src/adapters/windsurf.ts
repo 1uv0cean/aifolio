@@ -68,9 +68,15 @@ export const windsurfAdapter: ToolAdapter = {
 
     let cascadeKeys = 0;
     let anyDbError = false;
+    let unsupportedRuntime = false;
 
     for (const dbFile of dbPaths) {
-      const opened = await openReadOnlySqlite(dbFile);
+      const opened = await openReadOnlySqlite(dbFile, { homeDir: opts.homeDir });
+      if (opened.status === "unsupported_runtime") {
+        unsupportedRuntime = true;
+        signal.coverage.skippedUnreadable += 1;
+        continue;
+      }
       if (opened.status === "locked" || opened.status === "unsupported_wal" || opened.status === "error") {
         anyDbError = true;
         signal.coverage.skippedUnreadable += 1;
@@ -100,6 +106,10 @@ export const windsurfAdapter: ToolAdapter = {
       signal.reasonCode = "metadata_only_sqlite";
       addUnique(signal.modes, "cascade");
       if (signal.harness.instructionTypes.length > 0) addUnique(signal.modes, "rules");
+    } else if (unsupportedRuntime) {
+      signal.detected = true;
+      signal.telemetryLevel = "config_only";
+      signal.reasonCode = "unsupported_runtime";
     } else if (anyDbError) {
       signal.detected = true;
       signal.telemetryLevel = "config_only";

@@ -43,9 +43,15 @@ export const copilotAdapter: ToolAdapter = {
 
     const seenSessionIds = new Set<string>();
     let anyDbError = false;
+    let unsupportedRuntime = false;
 
     for (const dbPath of dbPaths) {
-      const opened = await openReadOnlySqlite(dbPath);
+      const opened = await openReadOnlySqlite(dbPath, { homeDir: opts.homeDir });
+      if (opened.status === "unsupported_runtime") {
+        unsupportedRuntime = true;
+        signal.coverage.skippedUnreadable += 1;
+        continue;
+      }
       if (opened.status === "locked" || opened.status === "unsupported_wal" || opened.status === "error") {
         anyDbError = true;
         signal.coverage.skippedUnreadable += 1;
@@ -104,6 +110,10 @@ export const copilotAdapter: ToolAdapter = {
       signal.telemetryLevel = "metadata_only";
       signal.reasonCode = "metadata_only_sqlite";
       addUnique(signal.modes, "chat");
+    } else if (unsupportedRuntime) {
+      signal.detected = true;
+      signal.telemetryLevel = "config_only";
+      signal.reasonCode = "unsupported_runtime";
     } else if (anyDbError) {
       signal.detected = true;
       signal.telemetryLevel = "config_only";

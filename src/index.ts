@@ -32,6 +32,7 @@ export type {
   SubmissionV2,
   TelemetryLevel,
   TokenVolumeBucket,
+  ToolCoverage,
   ToolId,
   ToolMode,
   ToolObserved,
@@ -39,6 +40,7 @@ export type {
   ToolSubmission,
   ToolSummary,
   WindowOption,
+  WorkspaceScope,
 } from "./schema.js";
 export {
   ALL_ADAPTERS,
@@ -63,6 +65,7 @@ export {
   buildSyntheticDemoSubmission,
   largestRemainderPercents,
   reduceSubmissionV2,
+  serializeCanonicalPayload,
 } from "./reducer.js";
 export { buildSubmissionFromSignals, computePortfolio } from "./scoring.js";
 export { clearScanCache, getScanCachePath, ScanCache } from "./scan-cache.js";

@@ -260,7 +260,7 @@ export function renderPortfolioHtml(payload: PayloadV2, opts: RenderHtmlOptions 
           '<div class="meta">' + data.activity.activeDays + ' active days · streak ' + data.activity.streakDays + ' (max ' + data.activity.longestStreak + ')</div>' +
         '</div>' +
       '</section>' +
-      '<section class="card"><div class="card-head"><h2 class="card-title">' + (lang==="ko"?"AI 도구 생태계 (8종 어댑터)":"AI Tool Ecosystem (8 Adapters)") + '</h2><span class="meta">' + data.detectedToolCount + '/8 detected</span></div><div class="tool-grid">' + toolsHtml + '</div></section>';
+      '<section class="card"><div class="card-head"><h2 class="card-title">' + (lang==="ko"?"AI 도구 생태계 (8종 어댑터)":"AI Tool Ecosystem (8 Adapters)") + '</h2><span class="meta">' + data.detectedToolCount + '/8 detected</span></div>' + (toolsHtml ? '<div class="tool-grid">' + toolsHtml + '</div>' : '<p class="meta">' + (lang==="ko"?"표시할 도구가 없습니다.":"No visible tools.") + '</p>') + '</section>';
 
     document.getElementById("langBtn").onclick = () => { lang = lang === "ko" ? "en" : "ko"; render(); };
     document.getElementById("themeBtn").onclick = () => {

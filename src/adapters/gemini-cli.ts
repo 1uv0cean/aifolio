@@ -11,13 +11,11 @@ import {
   readJsonSafe,
   runWithConcurrency,
   streamJsonlBytes,
-  walkFilesSafe,
+  walkFilesSafeAsync,
   type AdapterScanOptions,
   type ToolAdapter,
   type ToolScanSignal,
 } from "./types.js";
-
-const PARSER_VERSION = 2;
 
 export const geminiCliAdapter: ToolAdapter = {
   id: "gemini-cli",
@@ -60,7 +58,7 @@ export const geminiCliAdapter: ToolAdapter = {
       checkInst(path.join(projDir, "GEMINI.md"));
     }
 
-    const walked = walkFilesSafe(tmpDir, {
+    const walked = await walkFilesSafeAsync(tmpDir, {
       maxDepth: 4,
       maxFiles: 1000,
       maxVisitedEntries: 12_000,
@@ -85,7 +83,12 @@ export const geminiCliAdapter: ToolAdapter = {
       if (entry.path.endsWith(".jsonl")) {
         const stats = await streamJsonlBytes(entry.path, (rec) => {
           const tsMs = getTimestampMs(rec.timestamp ?? rec.startTime ?? rec.lastUpdated, opts.nowMs);
-          if (tsMs !== null) dates.add(new Date(tsMs).toISOString().slice(0, 10));
+          if (tsMs === null) {
+            signal.coverage.undatedRecords += 1;
+            return;
+          }
+          if (tsMs < opts.cutoffMs || tsMs > opts.nowMs) return;
+          dates.add(new Date(tsMs).toISOString().slice(0, 10));
           hasMsgs = true;
           if (typeof rec.model === "string") tiers[classifyModelTier(rec.model)] += 1;
           if (Array.isArray(rec.toolCalls)) {
@@ -97,16 +100,23 @@ export const geminiCliAdapter: ToolAdapter = {
         if (stats.readFailed) signal.coverage.skippedUnreadable += 1;
       } else {
         const data = readJsonSafe<Record<string, unknown>>(entry.path);
-        if (!data) return;
-        const tsStart = getTimestampMs(data.startTime ?? data.lastUpdated, opts.nowMs);
-        if (tsStart !== null) dates.add(new Date(tsStart).toISOString().slice(0, 10));
+        if (!data) {
+          signal.coverage.skippedUnreadable += 1;
+          return;
+        }
+        const fileTs = getTimestampMs(data.startTime ?? data.lastUpdated, opts.nowMs);
         if (Array.isArray(data.messages) && data.messages.length > 0) {
-          hasMsgs = true;
           for (const msg of data.messages) {
             if (!msg || typeof msg !== "object") continue;
             const m = msg as Record<string, unknown>;
-            const md = getTimestampMs(m.timestamp, opts.nowMs);
-            if (md !== null) dates.add(new Date(md).toISOString().slice(0, 10));
+            const md = getTimestampMs(m.timestamp, opts.nowMs) ?? fileTs;
+            if (md === null) {
+              signal.coverage.undatedRecords += 1;
+              continue;
+            }
+            if (md < opts.cutoffMs || md > opts.nowMs) continue;
+            hasMsgs = true;
+            dates.add(new Date(md).toISOString().slice(0, 10));
             if (typeof m.model === "string") tiers[classifyModelTier(m.model)] += 1;
             if (Array.isArray(m.toolCalls)) {
               toolCalls += m.toolCalls.length;
@@ -154,7 +164,6 @@ export const geminiCliAdapter: ToolAdapter = {
       signal.reasonCode = "no_activity_in_window";
     }
 
-    void PARSER_VERSION;
     return signal;
   },
 };

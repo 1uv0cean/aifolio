@@ -2,7 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export type SqliteOpenStatus = "ok" | "absent" | "locked" | "unsupported_wal" | "error";
+export type SqliteOpenStatus =
+  | "ok"
+  | "absent"
+  | "locked"
+  | "unsupported_wal"
+  | "unsupported_runtime"
+  | "error";
 
 export interface ReadOnlyDb {
   queryAll<T = Record<string, unknown>>(sql: string, params?: unknown[]): T[];
@@ -37,10 +43,18 @@ interface SqlJsModule {
   default?: (config?: Record<string, unknown>) => Promise<{ Database: new (data?: Uint8Array) => SqlJsDatabase }>;
 }
 
+const OWNER_FILE = "owner.json";
+const OWNER_MARKER = "aifolio-sqlite-temp";
+const MAX_DB_BYTES = 100 * 1024 * 1024;
+const STALE_TEMP_AGE_MS = 3_600_000;
+
 const activeTempDirs = new Set<string>();
 let hooksInstalled = false;
 let sqlJsPromise: Promise<{ Database: new (data?: Uint8Array) => SqlJsDatabase } | null> | null = null;
-const MAX_FALLBACK_DB_BYTES = 100 * 1024 * 1024;
+
+function getPrivateTempRoot(homeDir = os.homedir()): string {
+  return path.join(homeDir, ".aifolio", "tmp-sqlite");
+}
 
 function cleanupDir(dir: string): void {
   try {
@@ -68,52 +82,106 @@ function installExitCleanup(): void {
   });
 }
 
-/**
- * Conservatively reclaim stale owned temp copy directories older than 1 hour.
- */
-export function reclaimStaleTempDirs(): void {
+function isPidDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    const tmp = os.tmpdir();
-    const cutoff = Date.now() - 3_600_000;
-    for (const name of fs.readdirSync(tmp)) {
-      if (!name.startsWith("aifolio-db-")) continue;
-      const full = path.join(tmp, name);
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+  }
+}
+
+/**
+ * Reclaims ONLY positively identified stale directories inside the app-private
+ * `~/.aifolio/tmp-sqlite` root whose owner.json marker matches and whose PID is dead.
+ * Never scans or deletes arbitrary directories in os.tmpdir().
+ */
+export function reclaimStaleTempDirs(homeDir = os.homedir()): void {
+  const root = getPrivateTempRoot(homeDir);
+  if (!fs.existsSync(root)) return;
+  try {
+    const rootLst = fs.lstatSync(root);
+    if (rootLst.isSymbolicLink() || !rootLst.isDirectory()) return;
+    const cutoff = Date.now() - STALE_TEMP_AGE_MS;
+    for (const name of fs.readdirSync(root)) {
+      const full = path.join(root, name);
+      if (activeTempDirs.has(full)) continue;
       try {
         const lst = fs.lstatSync(full);
         if (!lst.isDirectory() || lst.isSymbolicLink()) continue;
-        if (lst.mtimeMs < cutoff) {
-          fs.rmSync(full, { recursive: true, force: true });
-        }
+        const ownerPath = path.join(full, OWNER_FILE);
+        const ownerLst = fs.lstatSync(ownerPath);
+        if (!ownerLst.isFile() || ownerLst.isSymbolicLink() || ownerLst.size > 1024) continue;
+        const owner = JSON.parse(fs.readFileSync(ownerPath, "utf8")) as {
+          marker?: string;
+          pid?: number;
+          createdAt?: number;
+        };
+        if (owner.marker !== OWNER_MARKER) continue;
+        if (typeof owner.createdAt !== "number" || owner.createdAt >= cutoff) continue;
+        if (typeof owner.pid !== "number" || !isPidDead(owner.pid)) continue;
+        fs.rmSync(full, { recursive: true, force: true });
       } catch {
-        // Ignore inaccessible or busy dirs.
+        // Leave unknown, active, or inaccessible dirs strictly untouched.
       }
     }
   } catch {
-    // Ignore tmpdir listing errors.
+    // Ignore errors listing private temp root.
   }
 }
 
-function hasNonEmptyWal(dbPath: string): boolean {
+function inspectWalState(dbPath: string): "none" | "nonempty" | "unknown" {
+  const walPath = `${dbPath}-wal`;
   try {
-    const walPath = `${dbPath}-wal`;
-    if (!fs.existsSync(walPath)) return false;
-    return fs.statSync(walPath).size > 0;
-  } catch {
-    return false;
+    const st = fs.lstatSync(walPath);
+    if (st.isSymbolicLink() || !st.isFile()) return "unknown";
+    return st.size > 0 ? "nonempty" : "none";
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return "none";
+    return "unknown";
   }
 }
 
-function copyToPrivateTemp(dbPath: string): { tempPath: string; cleanup: () => void } | null {
+function ensurePrivateTempRoot(homeDir = os.homedir()): string | null {
+  const root = getPrivateTempRoot(homeDir);
+  try {
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    const lst = fs.lstatSync(root);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+    try {
+      fs.chmodSync(root, 0o700);
+    } catch {
+      // Ignore POSIX chmod limitations on Windows.
+    }
+    return root;
+  } catch {
+    return null;
+  }
+}
+
+function copyToPrivateTemp(
+  dbPath: string,
+  homeDir = os.homedir()
+): { tempPath: string; cleanup: () => void } | null {
+  const root = ensurePrivateTempRoot(homeDir);
+  if (!root) return null;
+  reclaimStaleTempDirs(homeDir);
   installExitCleanup();
   let dir: string | null = null;
   try {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), "aifolio-db-"));
+    dir = fs.mkdtempSync(path.join(root, "snap-"));
     activeTempDirs.add(dir);
     try {
       fs.chmodSync(dir, 0o700);
     } catch {
-      // Ignore chmod limits on Windows.
+      // Ignore POSIX chmod limitations on Windows.
     }
+    fs.writeFileSync(
+      path.join(dir, OWNER_FILE),
+      JSON.stringify({ marker: OWNER_MARKER, pid: process.pid, createdAt: Date.now() }),
+      { encoding: "utf8", mode: 0o600 }
+    );
     const base = path.basename(dbPath);
     const tempPath = path.join(dir, base);
     fs.copyFileSync(dbPath, tempPath);
@@ -124,8 +192,25 @@ function copyToPrivateTemp(dbPath: string): { tempPath: string; cleanup: () => v
     }
     for (const suffix of ["-wal", "-shm"]) {
       const sidecar = `${dbPath}${suffix}`;
-      if (fs.existsSync(sidecar)) {
-        fs.copyFileSync(sidecar, `${tempPath}${suffix}`);
+      try {
+        const sLst = fs.lstatSync(sidecar);
+        if (sLst.isFile() && !sLst.isSymbolicLink()) {
+          if (sLst.size > MAX_DB_BYTES) {
+            cleanupDir(dir);
+            return null;
+          }
+          fs.copyFileSync(sidecar, `${tempPath}${suffix}`);
+          try {
+            fs.chmodSync(`${tempPath}${suffix}`, 0o600);
+          } catch {
+            // Ignore chmod limits on Windows.
+          }
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          cleanupDir(dir);
+          return null;
+        }
       }
     }
     const capturedDir = dir;
@@ -139,8 +224,14 @@ function copyToPrivateTemp(dbPath: string): { tempPath: string; cleanup: () => v
   }
 }
 
-export async function openReadOnlySqlite(dbPath: string): Promise<SqliteOpenResult> {
-  reclaimStaleTempDirs();
+export interface OpenSqliteOptions {
+  homeDir?: string;
+}
+
+export async function openReadOnlySqlite(
+  dbPath: string,
+  opts: OpenSqliteOptions = {}
+): Promise<SqliteOpenResult> {
   if (!fs.existsSync(dbPath)) return { db: null, status: "absent" };
 
   let lst: fs.Stats;
@@ -151,10 +242,12 @@ export async function openReadOnlySqlite(dbPath: string): Promise<SqliteOpenResu
     return { db: null, status: "locked" };
   }
 
-  // 1) Prefer Node 22.5+ built-in node:sqlite (native WAL support, zero disk copy when possible).
+  // 1) Prefer Node >= 22.13 unflagged built-in node:sqlite with readOnly: true.
+  let nativeSupported = false;
   try {
     const mod = (await import("node:sqlite" as string)) as NodeSqliteModule;
-    if (mod?.DatabaseSync) {
+    if (typeof mod?.DatabaseSync === "function") {
+      nativeSupported = true;
       let db: NodeSqliteDatabase | null = null;
       let tempCleanup: (() => void) | null = null;
       try {
@@ -165,7 +258,10 @@ export async function openReadOnlySqlite(dbPath: string): Promise<SqliteOpenResu
           // Ignore pragma rejection on read-only handles.
         }
       } catch {
-        const temp = copyToPrivateTemp(dbPath);
+        // Fail closed on oversized DB copies or ambiguous WAL state!
+        if (lst.size > MAX_DB_BYTES) return { db: null, status: "locked" };
+        if (inspectWalState(dbPath) === "unknown") return { db: null, status: "unsupported_wal" };
+        const temp = copyToPrivateTemp(dbPath, opts.homeDir);
         if (!temp) return { db: null, status: "locked" };
         tempCleanup = temp.cleanup;
         try {
@@ -194,12 +290,13 @@ export async function openReadOnlySqlite(dbPath: string): Promise<SqliteOpenResu
       };
     }
   } catch {
-    // Fall through to optional sql.js fallback only if user installed it separately.
+    // Fall through to optional sql.js only if user installed it separately.
   }
 
-  // 2) Optional fallback: sql.js WASM (never silently read stale main-only file with active WAL!).
-  if (hasNonEmptyWal(dbPath)) return { db: null, status: "unsupported_wal" };
-  if (lst.size > MAX_FALLBACK_DB_BYTES) return { db: null, status: "error" };
+  // 2) Optional fallback: sql.js WASM (fail closed on active or ambiguous WAL and >100 MiB).
+  const walState = inspectWalState(dbPath);
+  if (walState !== "none") return { db: null, status: "unsupported_wal" };
+  if (lst.size > MAX_DB_BYTES) return { db: null, status: "error" };
 
   try {
     if (!sqlJsPromise) {
@@ -210,7 +307,7 @@ export async function openReadOnlySqlite(dbPath: string): Promise<SqliteOpenResu
       })().catch(() => null);
     }
     const SQL = await sqlJsPromise;
-    if (!SQL) return { db: null, status: "error" };
+    if (!SQL) return { db: null, status: nativeSupported ? "error" : "unsupported_runtime" };
 
     const buffer = fs.readFileSync(dbPath);
     const db = new SQL.Database(new Uint8Array(buffer));

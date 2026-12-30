@@ -38,9 +38,13 @@ const NORMALIZED_FORBIDDEN_KEYS = new Set([
 ]);
 
 // Violation checks return fixed rule codes only — never echoing matched values.
+// windows_path_slash excludes URL schemes such as https:// and http://.
 const FORBIDDEN_VALUE_PATTERNS: Array<{ code: string; regex: RegExp }> = [
-  { code: "windows_path", regex: /[A-Za-z]:\\[A-Za-z0-9._\-\s\\]{2,}/ },
-  { code: "windows_path_slash", regex: /[A-Za-z]:\/[A-Za-z0-9._\-\s/]{2,}/ },
+  { code: "windows_path", regex: /(?:^|[\s"'=(])[A-Za-z]:\\[A-Za-z0-9._\-\s\\]{2,}/ },
+  {
+    code: "windows_path_slash",
+    regex: /(?:^|[\s"'=(])(?![A-Za-z][A-Za-z0-9+.-]*:\/\/)[A-Za-z]:\/[A-Za-z0-9._\-\s/]{2,}/,
+  },
   { code: "unc_path", regex: /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._\-\\]+/ },
   {
     code: "posix_abs_path",
@@ -55,8 +59,11 @@ const FORBIDDEN_VALUE_PATTERNS: Array<{ code: string; regex: RegExp }> = [
   { code: "slack_token", regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}/ },
   { code: "npm_token", regex: /\bnpm_[A-Za-z0-9]{20,}/ },
   { code: "aifolio_token", regex: /\baf(?:s)?_[A-Za-z0-9_-]{16,}/ },
-  { code: "jwt_token", regex: /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/ },
-  { code: "dotted_secret", regex: /\b[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b/ },
+  { code: "jwt_token", regex: /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/ },
+  {
+    code: "dotted_secret",
+    regex: /\b(?=[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b)(?=.*\d)[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/,
+  },
   { code: "bearer_header", regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/i },
   { code: "private_key_block", regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
   { code: "url_userinfo", regex: /https?:\/\/[^\s"'<>/@]+:[^\s"'<>/@]+@/i },
@@ -106,7 +113,6 @@ export type ShellCategory = "test" | "build" | "lint" | "git" | "debug" | "refac
 function extractPrimaryCommands(rawCommand: string): string[] {
   const trimmed = rawCommand.trim();
   if (!trimmed) return [];
-  // Split compound shell segments without executing anything.
   const segments = trimmed.split(/(?:&&|\|\||;|\r?\n|\|)/);
   const out: string[] = [];
   for (const seg of segments.slice(0, 6)) {
@@ -131,6 +137,7 @@ export function classifyShellCommand(rawCommand: string): ShellCategory {
     if (
       /^(?:vitest|jest|pytest|mocha|ava|playwright|cypress)\b/.test(part) ||
       /^(?:cargo|go|dotnet)\s+test\b/.test(part) ||
+      /^(?:gradle|gradlew|mvn|mvnw)\s+(?:test|check|verify)\b/.test(part) ||
       /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?::[a-z0-9_-]+)?\b/.test(part) ||
       /^node\s+--test\b/.test(part)
     ) {
@@ -139,7 +146,7 @@ export function classifyShellCommand(rawCommand: string): ShellCategory {
     if (
       /^(?:tsc|typecheck|esbuild|tsup|webpack|rollup|vite\s+build|next\s+build)\b/.test(part) ||
       /^(?:cargo|go|dotnet)\s+build\b/.test(part) ||
-      /^(?:gradle|gradlew|mvn|mvnw)\b/.test(part) ||
+      /^(?:gradle|gradlew|mvn|mvnw)\s+(?:build|compile|package|assemble)\b/.test(part) ||
       /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|typecheck)\b/.test(part)
     ) {
       best = "build";
@@ -178,20 +185,28 @@ export function classifyShellCommand(rawCommand: string): ShellCategory {
 export type ModelTier = "frontier" | "balanced" | "fast" | "unknown";
 
 /**
- * Anchored provider/family classifier (no substring false positives such as "gemini" matching "mini").
- * Unrecognized model IDs return "unknown" and are excluded from tier percentage denominators.
+ * Versioned provider/family classifier with anchored variant tokens.
+ * Unfamiliar providers (even with generic suffixes like "-small") return "unknown"
+ * and are excluded from tier percentage denominators.
  */
 export function classifyModelTier(modelName: string): ModelTier {
   const m = String(modelName || "").trim().toLowerCase();
   if (!m) return "unknown";
 
-  // Check explicit fast / lite variants first (anchored tokens only).
-  const isFast =
-    /(?:^|[-_./\s])(?:haiku|mini|nano|lite|luna|flash|small|instant)(?:$|[-_./\s\d])/.test(m) &&
-    !/(?:^|[-_./\s])(?:opus|astra|ultra)(?:$|[-_./\s\d])/.test(m);
-  if (isFast) return "fast";
+  const knownProvider =
+    /(?:^|[-_./\s])(?:claude|anthropic|gpt|openai|o1|o3|o4|codex|gemini|deepseek|mistral|llama|qwen)(?:$|[-_./\s\d])/.test(
+      m
+    );
+  if (!knownProvider) return "unknown";
 
-  // Explicit frontier families (must NOT match claude-4-sonnet!).
+  const isFast =
+    /(?:^|[-_./\s])(?:haiku|mini|nano|lite|luna|flash|instant)(?:$|[-_./\s\d])/.test(m) ||
+    (/(?:^|[-_./\s])(?:mistral|llama|qwen)(?:$|[-_./\s\d])/.test(m) &&
+      /(?:^|[-_./\s])small(?:$|[-_./\s\d])/.test(m));
+  if (isFast && !/(?:^|[-_./\s])(?:opus|astra|ultra)(?:$|[-_./\s\d])/.test(m)) {
+    return "fast";
+  }
+
   const isFrontier =
     /(?:^|[-_./\s])(?:opus|astra|ultra|reasoner)(?:$|[-_./\s\d])/.test(m) ||
     /(?:^|[-_./\s])(?:o1|o3)(?:$|[-_./\s])/.test(m) ||
@@ -201,7 +216,6 @@ export function classifyModelTier(modelName: string): ModelTier {
     /(?:^|[-_./\s])deepseek-r1(?:$|[-_./\s])/.test(m);
   if (isFrontier) return "frontier";
 
-  // Explicit balanced families.
   const isBalanced =
     /(?:^|[-_./\s])(?:sonnet|sol|codex)(?:$|[-_./\s\d])/.test(m) ||
     /(?:^|[-_./\s])gpt-4o(?:$|[-_./\s\d])/.test(m) ||

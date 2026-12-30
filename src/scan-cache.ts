@@ -3,12 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 const CACHE_TTL_MS = 7 * 86_400_000;
 const MAX_CACHE_ENTRIES = 5_000;
+const MAX_READ_BYTES = 16 * 1024 * 1024;
+const MAX_WRITE_BYTES = 12 * 1024 * 1024;
 
 export interface CachedFileEntry<T = unknown> {
   v: number;
+  w: string;
   size: number;
   mtimeMs: number;
   expiresAt: number;
@@ -21,12 +24,17 @@ interface CacheFileShape {
 }
 
 export function getScanCachePath(homeDir = os.homedir()): string {
-  return path.join(homeDir, ".aifolio", "scan-cache-v2.json");
+  return path.join(homeDir, ".aifolio", "scan-cache-v3.json");
 }
 
-export function hashFileKey(adapterId: string, parserVersion: number, filePath: string): string {
+export function hashFileKey(
+  adapterId: string,
+  parserVersion: number,
+  filePath: string,
+  windowKey = ""
+): string {
   return createHash("sha256")
-    .update(`${adapterId}:v${parserVersion}:${path.resolve(filePath)}`, "utf8")
+    .update(`${adapterId}:v${parserVersion}:${windowKey}:${path.resolve(filePath)}`, "utf8")
     .digest("hex")
     .slice(0, 32);
 }
@@ -50,6 +58,21 @@ function ensurePrivateDir(dirPath: string): boolean {
   }
 }
 
+function isValidEntryShape(v: unknown): v is CachedFileEntry {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const e = v as Record<string, unknown>;
+  if (e.v !== CACHE_VERSION) return false;
+  if (typeof e.w !== "string" || e.w.length > 64) return false;
+  if (typeof e.size !== "number" || !Number.isFinite(e.size) || e.size < 0) return false;
+  if (typeof e.mtimeMs !== "number" || !Number.isFinite(e.mtimeMs) || e.mtimeMs < 0) return false;
+  if (typeof e.expiresAt !== "number" || !Number.isFinite(e.expiresAt)) return false;
+  if (!e.data || typeof e.data !== "object" || Array.isArray(e.data)) return false;
+  const d = e.data as Record<string, unknown>;
+  if (d.readFailed === true) return false;
+  if (d.activeDates !== undefined && !Array.isArray(d.activeDates)) return false;
+  return true;
+}
+
 export class ScanCache {
   private entries = new Map<string, CachedFileEntry>();
   private dirty = false;
@@ -68,23 +91,24 @@ export class ScanCache {
     try {
       if (!fs.existsSync(this.filePath)) return;
       const lst = fs.lstatSync(this.filePath);
-      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 16 * 1024 * 1024) return;
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_READ_BYTES) return;
       const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as Partial<CacheFileShape>;
       if (parsed.version !== CACHE_VERSION || !parsed.entries || typeof parsed.entries !== "object") {
         return;
       }
       const now = Date.now();
       for (const [k, v] of Object.entries(parsed.entries)) {
-        if (!v || typeof v !== "object") continue;
-        if (v.v !== CACHE_VERSION || typeof v.size !== "number" || typeof v.mtimeMs !== "number") continue;
-        if (typeof v.expiresAt !== "number" || v.expiresAt < now) {
+        if (!isValidEntryShape(v)) {
+          this.dirty = true;
+          continue;
+        }
+        if (v.expiresAt < now) {
           this.dirty = true;
           continue;
         }
         this.entries.set(k, v);
       }
     } catch {
-      // Corrupt cache is ignored cleanly and rebuilt.
       this.entries.clear();
     }
   }
@@ -93,13 +117,19 @@ export class ScanCache {
     adapterId: string,
     parserVersion: number,
     filePath: string,
-    stat: { size: number; mtimeMs: number }
+    stat: { size: number; mtimeMs: number },
+    windowKey = ""
   ): T | null {
     if (!this.enabled) return null;
-    const key = hashFileKey(adapterId, parserVersion, filePath);
+    const key = hashFileKey(adapterId, parserVersion, filePath, windowKey);
     const hit = this.entries.get(key);
     if (!hit) return null;
-    if (hit.v !== CACHE_VERSION || hit.size !== stat.size || Math.abs(hit.mtimeMs - stat.mtimeMs) > 1) {
+    if (
+      hit.v !== CACHE_VERSION ||
+      hit.w !== windowKey ||
+      hit.size !== stat.size ||
+      hit.mtimeMs !== stat.mtimeMs
+    ) {
       return null;
     }
     if (hit.expiresAt < Date.now()) {
@@ -107,7 +137,6 @@ export class ScanCache {
       this.dirty = true;
       return null;
     }
-    // LRU touch
     this.entries.delete(key);
     this.entries.set(key, hit);
     return hit.data as T;
@@ -118,13 +147,17 @@ export class ScanCache {
     parserVersion: number,
     filePath: string,
     stat: { size: number; mtimeMs: number },
-    data: T
+    data: T,
+    windowKey = ""
   ): void {
     if (!this.enabled) return;
-    const key = hashFileKey(adapterId, parserVersion, filePath);
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    if ((data as Record<string, unknown>).readFailed === true) return;
+    const key = hashFileKey(adapterId, parserVersion, filePath, windowKey);
     if (this.entries.has(key)) this.entries.delete(key);
     this.entries.set(key, {
       v: CACHE_VERSION,
+      w: windowKey,
       size: stat.size,
       mtimeMs: stat.mtimeMs,
       expiresAt: Date.now() + CACHE_TTL_MS,
@@ -142,13 +175,25 @@ export class ScanCache {
     if (!this.enabled || !this.dirty) return;
     const dir = path.dirname(this.filePath);
     if (!ensurePrivateDir(dir)) return;
-    const obj: Record<string, CachedFileEntry> = {};
-    for (const [k, v] of this.entries) obj[k] = v;
+
+    let serialized = "";
+    while (this.entries.size > 0) {
+      const obj: Record<string, CachedFileEntry> = {};
+      for (const [k, v] of this.entries) obj[k] = v;
+      serialized = JSON.stringify({ version: CACHE_VERSION, entries: obj });
+      if (Buffer.byteLength(serialized, "utf8") <= MAX_WRITE_BYTES) break;
+      const dropCount = Math.max(1, Math.floor(this.entries.size * 0.1));
+      const keys = [...this.entries.keys()].slice(0, dropCount);
+      for (const k of keys) this.entries.delete(k);
+    }
+    if (!serialized || Buffer.byteLength(serialized, "utf8") > MAX_WRITE_BYTES) return;
+
     const tmpPath = path.join(dir, `.scan-cache-${process.pid}-${Date.now()}.tmp`);
     try {
-      fs.writeFileSync(tmpPath, JSON.stringify({ version: CACHE_VERSION, entries: obj }), {
+      fs.writeFileSync(tmpPath, serialized, {
         encoding: "utf8",
         mode: 0o600,
+        flag: "wx",
       });
       fs.renameSync(tmpPath, this.filePath);
       try {

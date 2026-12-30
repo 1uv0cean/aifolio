@@ -21,8 +21,12 @@ describe("rendering & honest provenance wording (P0-1, P2-3, P2-4)", () => {
     expect(badge).toContain("demo");
     expect(badge).toMatch(/^<svg /);
 
-    expect(term).toContain("Self-reported local scan");
+    expect(term).toContain("Synthetic Demo");
     expect(term).not.toMatch(/Verified/i);
+
+    const selfTerm = formatTerminalSummary({ ...demo, provenance: "self_reported_local_scan" }, 1200);
+    expect(selfTerm).toContain("Self-reported local scan");
+    expect(selfTerm).not.toMatch(/Verified/i);
   });
 
   it("renders honest N/A composite for insufficient evidence", () => {

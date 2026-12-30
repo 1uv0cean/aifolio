@@ -3,11 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { assertPrivacyClean } from "./privacy.js";
-import { PayloadV2Schema, SubmissionV2Schema, type PayloadV2, type SubmissionV2 } from "./schema.js";
+import { reduceSubmissionV2 } from "./reducer.js";
+import { SubmissionV2Schema, type PayloadV2, type SubmissionV2 } from "./schema.js";
 
 export const DEFAULT_ENDPOINT = "https://hyerok.com";
 const FETCH_TIMEOUT_MS = 15_000;
-const ALLOWED_VERIFICATION_ORIGIN = "https://github.com";
+const ALLOWED_VERIFICATION_URI = "https://github.com/login/device";
 
 export interface StoredCredentials {
   endpoint: string;
@@ -48,19 +49,71 @@ export function normalizeEndpoint(raw?: string, opts: { allowLoopbackHttp?: bool
   if (parsed.protocol === "https:") {
     return parsed.origin;
   }
-  if (parsed.protocol === "http:" && (opts.allowLoopbackHttp !== false) && isLoopbackHost(parsed.hostname)) {
+  if (parsed.protocol === "http:" && opts.allowLoopbackHttp !== false && isLoopbackHost(parsed.hostname)) {
     return parsed.origin;
   }
   throw new Error("HTTPS is required for publish endpoints (HTTP allowed only for loopback testing).");
 }
 
 function validateVerificationUri(raw?: string): string {
-  if (!raw) return `${ALLOWED_VERIFICATION_ORIGIN}/login/device`;
+  if (!raw) return ALLOWED_VERIFICATION_URI;
   const parsed = new URL(raw);
-  if (parsed.origin !== ALLOWED_VERIFICATION_ORIGIN || parsed.protocol !== "https:") {
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.origin !== "https://github.com" ||
+    parsed.pathname !== "/login/device" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.port ||
+    parsed.search ||
+    parsed.hash
+  ) {
     throw new Error("Server returned an untrusted verification URI.");
   }
-  return parsed.toString();
+  return ALLOWED_VERIFICATION_URI;
+}
+
+function winSystemExe(name: string): string {
+  return path.join(process.env.SystemRoot || "C:\\Windows", "System32", name);
+}
+
+function getCurrentWindowsSid(): { sid: string; accountName: string } {
+  const raw = execFileSync(winSystemExe("whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
+    encoding: "utf8",
+    timeout: 3000,
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim();
+  const sidMatch = raw.match(/S-1-[0-9-]+/);
+  if (!sidMatch) {
+    throw new Error("Unable to determine current Windows user SID for credential ACL hardening.");
+  }
+  const firstCol = raw.split(",")[0]?.replace(/^"|"$/g, "") || "";
+  const accountLeaf = firstCol.includes("\\") ? firstCol.split("\\").pop() || firstCol : firstCol;
+  return { sid: sidMatch[0], accountName: accountLeaf.toLowerCase() };
+}
+
+function applyAndVerifyWindowsAcl(targetPath: string): void {
+  const { sid, accountName } = getCurrentWindowsSid();
+  const icacls = winSystemExe("icacls.exe");
+  execFileSync(icacls, [targetPath, "/inheritance:r", "/grant:r", `*${sid}:(R,W)`], {
+    stdio: "ignore",
+    timeout: 3000,
+  });
+  const checkOut = execFileSync(icacls, [targetPath], {
+    encoding: "utf8",
+    timeout: 3000,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const lower = checkOut.toLowerCase();
+  const forbiddenPrincipals = ["everyone", "builtin\\users", "authenticated users"];
+  for (const principal of forbiddenPrincipals) {
+    if (lower.includes(principal)) {
+      throw new Error(`Credential file ACL verification failed (unexpected principal: ${principal}).`);
+    }
+  }
+  if (!lower.includes(sid.toLowerCase()) && (!accountName || !lower.includes(accountName))) {
+    throw new Error("Credential file ACL verification failed (owner principal not confirmed).");
+  }
 }
 
 function ensurePrivateDir(dirPath: string): void {
@@ -75,7 +128,7 @@ function ensurePrivateDir(dirPath: string): void {
   try {
     fs.chmodSync(dirPath, 0o700);
   } catch {
-    // Ignore POSIX chmod limitations on Windows.
+    // POSIX chmod is best-effort on Windows; per-file ACLs are verified below.
   }
 }
 
@@ -111,22 +164,17 @@ export function saveCredentials(creds: StoredCredentials, homeDir = os.homedir()
       JSON.stringify({ endpoint: normalized, handle: creds.handle, token: creds.token }, null, 2),
       { encoding: "utf8", mode: 0o600, flag: "wx" }
     );
-    fs.renameSync(tmpPath, filePath);
-    try {
-      fs.chmodSync(filePath, 0o600);
-    } catch {
-      // Ignore chmod limits on Windows.
+    // Harden and verify owner-only ACL on temp file BEFORE atomic rename into place!
+    if (process.platform === "win32") {
+      applyAndVerifyWindowsAcl(tmpPath);
+    } else {
+      fs.chmodSync(tmpPath, 0o600);
     }
-    if (process.platform === "win32" && process.env.USERNAME) {
-      try {
-        execFileSync(
-          "icacls",
-          [filePath, "/inheritance:r", "/grant:r", `${process.env.USERNAME}:(R,W)`],
-          { stdio: "ignore", timeout: 3000 }
-        );
-      } catch {
-        // Best-effort Windows ACL hardening.
-      }
+    fs.renameSync(tmpPath, filePath);
+    if (process.platform === "win32") {
+      applyAndVerifyWindowsAcl(filePath);
+    } else {
+      fs.chmodSync(filePath, 0o600);
     }
   } catch (err) {
     try {
@@ -264,22 +312,24 @@ export interface PublishOptions {
 }
 
 /**
- * Validates and privacy-audits the canonical SubmissionV2 (and derived PayloadV2)
- * before sending ANY bytes over the network.
+ * Validates SubmissionV2 and freshly re-derives canonical PayloadV2 locally
+ * before sending any bytes over the network (ignores any stale caller digest).
  */
 export async function publishPortfolio(
   submission: SubmissionV2,
-  payload: PayloadV2,
+  _payload: PayloadV2 | undefined,
   opts: PublishOptions
 ): Promise<PublishResult> {
   const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
   const endpoint = normalizeEndpoint(opts.endpoint);
 
-  // Strict pre-flight validation + privacy audit (never trust caller objects!).
   const cleanSubmission = SubmissionV2Schema.parse(submission);
-  const cleanPayload = PayloadV2Schema.parse(payload);
+  if (cleanSubmission.provenance !== "self_reported_local_scan") {
+    throw new Error("Only self_reported_local_scan submissions may be published.");
+  }
+  const derived = reduceSubmissionV2(cleanSubmission);
   const auditSub = assertPrivacyClean(cleanSubmission);
-  const auditPay = assertPrivacyClean(cleanPayload);
+  const auditPay = assertPrivacyClean(derived);
   if (!auditSub.ok || !auditPay.ok) {
     const codes = [...new Set([...auditSub.violations, ...auditPay.violations])].join(",");
     throw new Error(`Privacy check blocked publication (${codes}).`);
@@ -287,7 +337,7 @@ export async function publishPortfolio(
 
   const bodyStr = JSON.stringify({
     submission: cleanSubmission,
-    contentDigest: cleanPayload.contentDigest,
+    contentDigest: derived.contentDigest,
   });
   if (Buffer.byteLength(bodyStr, "utf8") > 65_536) {
     throw new Error("Serialized payload exceeds the 64 KiB publication limit.");

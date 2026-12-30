@@ -2,10 +2,12 @@ import { z } from "zod";
 
 export const CLI_VERSION = "0.1.0";
 export const SCHEMA_VERSION = 2 as const;
-export const METHODOLOGY_VERSION = "2.0.0" as const;
+export const METHODOLOGY_VERSION = "2.1.0" as const;
 
 export const MIN_DIRECT_SESSIONS_FOR_SCORE = 30;
 export const MIN_DIRECT_DAYS_FOR_SCORE = 7;
+export const MIN_AXIS_SAMPLES = 30;
+export const MIN_VERIFY_OUTCOME_COVERAGE = 0.8;
 export const MAX_PAYLOAD_BYTES = 65_536;
 export const MAX_DAILY_ENTRIES = 366;
 
@@ -56,15 +58,18 @@ export const ToolIdSchema = z.enum([
 ]);
 export type ToolId = z.infer<typeof ToolIdSchema>;
 
-export const TOOL_CATALOG: Record<ToolId, { name: string; kind: "CLI" | "IDE" | "IDE/CLI" }> = {
-  "claude-code": { name: "Claude Code", kind: "CLI" },
-  codex: { name: "Codex CLI", kind: "CLI" },
-  cursor: { name: "Cursor", kind: "IDE" },
-  "gemini-cli": { name: "Gemini CLI", kind: "CLI" },
-  antigravity: { name: "Antigravity", kind: "IDE" },
-  opencode: { name: "OpenCode", kind: "CLI" },
-  copilot: { name: "GitHub Copilot", kind: "IDE/CLI" },
-  windsurf: { name: "Windsurf", kind: "IDE" },
+export const TOOL_CATALOG: Record<
+  ToolId,
+  { name: string; kind: "CLI" | "IDE" | "IDE/CLI"; directCapable: boolean }
+> = {
+  "claude-code": { name: "Claude Code", kind: "CLI", directCapable: true },
+  codex: { name: "Codex CLI", kind: "CLI", directCapable: true },
+  cursor: { name: "Cursor", kind: "IDE", directCapable: false },
+  "gemini-cli": { name: "Gemini CLI", kind: "CLI", directCapable: true },
+  antigravity: { name: "Antigravity", kind: "IDE", directCapable: true },
+  opencode: { name: "OpenCode", kind: "CLI", directCapable: false },
+  copilot: { name: "GitHub Copilot", kind: "IDE/CLI", directCapable: false },
+  windsurf: { name: "Windsurf", kind: "IDE", directCapable: false },
 };
 
 export const ALL_TOOL_IDS: readonly ToolId[] = [
@@ -102,6 +107,7 @@ export const ToolReasonCodeSchema = z.enum([
   "metadata_only_sqlite",
   "archives_unparsed",
   "locked_or_unreadable",
+  "unsupported_runtime",
   "partial_scan",
 ]);
 export type ToolReasonCode = z.infer<typeof ToolReasonCodeSchema>;
@@ -222,6 +228,16 @@ export const HarnessSchema = z.strictObject({
 });
 export type Harness = z.infer<typeof HarnessSchema>;
 
+export const ToolCoverageSchema = z.strictObject({
+  truncated: z.boolean(),
+  skippedUnreadable: z.number().int().min(0).max(1_000_000),
+  skippedSymlinks: z.number().int().min(0).max(1_000_000),
+  skippedOversizedLines: z.number().int().min(0).max(10_000_000),
+  skippedArchives: z.number().int().min(0).max(100_000),
+  undatedRecords: z.number().int().min(0).max(10_000_000),
+});
+export type ToolCoverage = z.infer<typeof ToolCoverageSchema>;
+
 export const ToolObservedSchema = z
   .strictObject({
     available: z.boolean(),
@@ -240,6 +256,36 @@ export const ToolObservedSchema = z
     spectrumCounts: SpectrumCountsSchema,
   })
   .superRefine((obs, ctx) => {
+    const spTotal =
+      obs.spectrumCounts.feature +
+      obs.spectrumCounts.debug +
+      obs.spectrumCounts.testVerify +
+      obs.spectrumCounts.refactor +
+      obs.spectrumCounts.designReview +
+      obs.spectrumCounts.unclassified;
+
+    if (!obs.available) {
+      if (
+        obs.tasks !== 0 ||
+        obs.toolCalls !== 0 ||
+        obs.planModeTasks !== 0 ||
+        obs.subagentParentTasks !== 0 ||
+        obs.childSubagentRuns !== 0 ||
+        obs.editTasks !== 0 ||
+        obs.verifyAttemptedAfterLastEditTasks !== 0 ||
+        obs.verifyPassedAfterLastEditTasks !== 0 ||
+        obs.verifyUnknownOutcomeTasks !== 0 ||
+        obs.tokenTurns !== 0 ||
+        obs.cacheReadRatio !== null ||
+        obs.tokenVolumeBucket !== null ||
+        spTotal !== 0
+      ) {
+        ctx.addIssue({ code: "custom", message: "observed.available=false requires zeroed counts" });
+      }
+    }
+    if (obs.toolCalls === 0 && spTotal > 0) {
+      ctx.addIssue({ code: "custom", message: "spectrumCounts requires toolCalls > 0" });
+    }
     if (obs.planModeTasks > obs.tasks) {
       ctx.addIssue({ code: "custom", message: "planModeTasks exceeds tasks" });
     }
@@ -264,8 +310,8 @@ export const ToolObservedSchema = z
     ) {
       ctx.addIssue({ code: "custom", message: "verify outcomes exceed verifyAttempted" });
     }
-    if (obs.tokenTurns === 0 && obs.cacheReadRatio !== null) {
-      ctx.addIssue({ code: "custom", message: "cacheReadRatio requires tokenTurns > 0" });
+    if (obs.tokenTurns === 0 && (obs.cacheReadRatio !== null || obs.tokenVolumeBucket !== null)) {
+      ctx.addIssue({ code: "custom", message: "token metrics require tokenTurns > 0" });
     }
   });
 export type ToolObserved = z.infer<typeof ToolObservedSchema>;
@@ -288,11 +334,10 @@ export const ToolSubmissionSchema = z
     modelTiers: ModelTiersSchema,
     observed: ToolObservedSchema,
     harness: HarnessSchema,
-    skippedFiles: z.number().int().min(0).max(100_000).optional(),
-    skippedArchives: z.number().int().min(0).max(100_000).optional(),
+    coverage: ToolCoverageSchema,
   })
   .superRefine((tool, ctx) => {
-    // Unique sorted dailySessions
+    const cap = TOOL_CATALOG[tool.id];
     let prev = "";
     let dailySum = 0;
     for (const d of tool.dailySessions) {
@@ -303,24 +348,62 @@ export const ToolSubmissionSchema = z
       prev = d.date;
       dailySum += d.sessions;
     }
-    if (tool.telemetryLevel === "direct" && dailySum !== tool.sessions) {
-      ctx.addIssue({ code: "custom", message: "direct tool sessions must equal sum(dailySessions)" });
-    }
-    if (tool.telemetryLevel !== "direct") {
-      if (tool.observed.available || tool.observed.tasks !== 0 || tool.observed.toolCalls !== 0) {
-        ctx.addIssue({ code: "custom", message: "non-direct tool cannot report observed behavioral counts" });
+
+    if (tool.telemetryLevel === "direct") {
+      if (!cap.directCapable) {
+        ctx.addIssue({ code: "custom", message: `${tool.id} does not support direct telemetry` });
       }
-      if (tool.modelTiers.unit !== "none") {
-        ctx.addIssue({ code: "custom", message: "non-direct tool must use modelTiers.unit='none'" });
+      if (!tool.detected) {
+        ctx.addIssue({ code: "custom", message: "direct tool must have detected=true" });
       }
-      const sp = tool.observed.spectrumCounts;
-      if (sp.feature + sp.debug + sp.testVerify + sp.refactor + sp.designReview + sp.unclassified !== 0) {
-        ctx.addIssue({ code: "custom", message: "non-direct tool cannot report spectrumCounts" });
+      if (tool.sessions <= 0 || dailySum !== tool.sessions) {
+        ctx.addIssue({ code: "custom", message: "direct tool sessions must be >0 and equal sum(dailySessions)" });
+      }
+      if (tool.observed.tasks > tool.sessions) {
+        ctx.addIssue({ code: "custom", message: "observed.tasks cannot exceed sessions" });
+      }
+    } else {
+      const mt = tool.modelTiers;
+      if (mt.unit !== "none" || mt.frontier !== 0 || mt.balanced !== 0 || mt.fast !== 0 || mt.unknown !== 0) {
+        ctx.addIssue({ code: "custom", message: "non-direct tool must have zeroed modelTiers with unit='none'" });
+      }
+      if (tool.observed.available) {
+        ctx.addIssue({ code: "custom", message: "non-direct tool cannot set observed.available=true" });
+      }
+      if (tool.dailySessions.length > 0) {
+        ctx.addIssue({ code: "custom", message: "non-direct tool cannot include dailySessions" });
       }
     }
-    if (tool.telemetryLevel === "absent" && (tool.detected || tool.sessions !== 0)) {
-      ctx.addIssue({ code: "custom", message: "absent tool must have detected=false and sessions=0" });
+
+    if (tool.telemetryLevel === "metadata_only" && !tool.detected) {
+      ctx.addIssue({ code: "custom", message: "metadata_only tool must have detected=true" });
     }
+    if (tool.telemetryLevel === "config_only") {
+      if (!tool.detected || tool.sessions !== 0) {
+        ctx.addIssue({ code: "custom", message: "config_only tool must have detected=true and sessions=0" });
+      }
+    }
+    if (tool.telemetryLevel === "absent") {
+      const h = tool.harness;
+      if (
+        tool.detected ||
+        tool.sessions !== 0 ||
+        tool.modes.length > 0 ||
+        h.instructionFiles !== 0 ||
+        h.instructionTypes.length > 0 ||
+        h.customSkills !== 0 ||
+        h.mcpCategories.length > 0 ||
+        h.mcpRegistrations !== 0 ||
+        h.hooks !== 0 ||
+        h.plugins !== 0
+      ) {
+        ctx.addIssue({ code: "custom", message: "absent tool must have detected=false and zeroed fields" });
+      }
+    }
+    if (!tool.detected && tool.telemetryLevel !== "absent") {
+      ctx.addIssue({ code: "custom", message: "detected=false requires telemetryLevel='absent'" });
+    }
+
     if (new Set(tool.modes).size !== tool.modes.length) {
       ctx.addIssue({ code: "custom", message: "modes must be unique" });
     }
@@ -344,6 +427,12 @@ export const ScanCoverageSchema = z.strictObject({
   projectDirsCapped: z.boolean(),
 });
 export type ScanCoverage = z.infer<typeof ScanCoverageSchema>;
+
+export const WorkspaceScopeSchema = z.strictObject({
+  projectDirsScanned: z.number().int().min(0).max(100),
+  projectDirsCapped: z.boolean(),
+});
+export type WorkspaceScope = z.infer<typeof WorkspaceScopeSchema>;
 
 export const GitCrossCheckSchema = z.strictObject({
   enabled: z.literal(true),
@@ -375,14 +464,29 @@ export const SubmissionV2Schema = z
     windowEnd: CalendarDateSchema,
     generatedAt: IsoTimestampSchema,
     privacy: PrivacyFlagsSchema,
-    scanCoverage: ScanCoverageSchema,
+    workspaceScope: WorkspaceScopeSchema,
     tools: z.array(ToolSubmissionSchema).min(1).max(8),
     gitCrossCheck: GitCrossCheckSchema.optional(),
   })
   .superRefine((sub, ctx) => {
     if (sub.windowStart > sub.windowEnd) {
       ctx.addIssue({ code: "custom", message: "windowStart must be <= windowEnd" });
+      return;
     }
+    const spanDays = Math.round(
+      (Date.parse(`${sub.windowEnd}T00:00:00Z`) - Date.parse(`${sub.windowStart}T00:00:00Z`)) / 86_400_000
+    );
+    const expectedSpan =
+      sub.window === "90d" ? 89 : sub.window === "180d" ? 179 : sub.window === "365d" ? 364 : null;
+    if (expectedSpan !== null && spanDays !== expectedSpan) {
+      ctx.addIssue({
+        code: "custom",
+        message: `window ${sub.window} requires exact ${expectedSpan + 1}-day span`,
+      });
+    } else if (sub.window === "all" && spanDays > 366) {
+      ctx.addIssue({ code: "custom", message: "all window span cannot exceed 366 days" });
+    }
+
     const seen = new Set<string>();
     for (const t of sub.tools) {
       if (seen.has(t.id)) {
@@ -425,6 +529,7 @@ export const AgenticEvidenceSchema = z.strictObject({
 
 export const EfficiencyEvidenceSchema = z.strictObject({
   cacheHitPct: z.number().int().min(0).max(100).nullable(),
+  cacheHitMethod: z.literal("turn_weighted_tool_mean"),
   tokenTurns: z.number().int().min(0),
   tokenDataAvailable: z.boolean(),
   frontierSharePct: z.number().int().min(0).max(100).nullable(),
@@ -493,11 +598,13 @@ export type Eligibility = z.infer<typeof EligibilitySchema>;
 
 export const EfficiencySchema = z.strictObject({
   cacheHitRatio: z.number().min(0).max(1).finite().nullable(),
+  cacheHitMethod: z.literal("turn_weighted_tool_mean"),
   verifyAttemptedRatio: z.number().min(0).max(1).finite().nullable(),
   verifyPassedRatio: z.number().min(0).max(1).finite().nullable(),
   avgStepsPerTask: z.number().min(0).finite().nullable(),
   tokenDataAvailable: z.boolean(),
   totalTokensBucket: TokenVolumeBucketSchema.nullable(),
+  totalTokensBucketKind: z.literal("largest_tool_bucket"),
 });
 export type Efficiency = z.infer<typeof EfficiencySchema>;
 
@@ -510,7 +617,6 @@ export const PayloadV2Schema = z.strictObject({
   windowStart: CalendarDateSchema,
   windowEnd: CalendarDateSchema,
   generatedAt: IsoTimestampSchema,
-  contentDigest: DigestSchema,
   privacy: PrivacyFlagsSchema,
   scanCoverage: ScanCoverageSchema,
   eligibility: EligibilitySchema,
@@ -518,6 +624,7 @@ export const PayloadV2Schema = z.strictObject({
   overallScore: z.number().int().min(0).max(100).nullable(),
   totalSessions: z.number().int().min(0).max(4_000_000),
   directSessions: z.number().int().min(0).max(4_000_000),
+  metadataSessions: z.number().int().min(0).max(4_000_000),
   detectedToolCount: z.number().int().min(0).max(8),
   totalAdapters: z.literal(8),
   axes: z.strictObject({
@@ -547,12 +654,13 @@ export const PayloadV2Schema = z.strictObject({
       evidence: ConsistencyEvidenceSchema,
     }),
   }),
-  tools: z.array(ToolSummarySchema).min(1).max(8),
+  tools: z.array(ToolSummarySchema).min(0).max(8),
   spectrum: SpectrumSchema,
   efficiency: EfficiencySchema,
   harness: HarnessSchema,
+  inventoryHarness: HarnessSchema,
   activity: z.strictObject({
-    unit: z.literal("unique_sessions_started"),
+    unit: z.literal("sessions_by_first_in_window_day"),
     gridDays: z.number().int().min(1).max(366),
     activeDays: z.number().int().min(0).max(366),
     streakDays: z.number().int().min(0).max(366),
@@ -562,9 +670,9 @@ export const PayloadV2Schema = z.strictObject({
     buckets: z.array(ActivityBucketSchema).max(366),
   }),
   gitCrossCheck: GitCrossCheckSchema.optional(),
+  contentDigest: DigestSchema,
 });
 export type PayloadV2 = z.infer<typeof PayloadV2Schema>;
 
-// Back-compat type alias for internal call sites transitioning cleanly.
 export type PayloadV1 = PayloadV2;
 export const PayloadV1Schema = PayloadV2Schema;

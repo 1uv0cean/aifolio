@@ -11,23 +11,56 @@ import {
   countNonEmptyEntries,
   createEmptySignal,
   isNonEmptyRegularFile,
+  makeWindowKey,
   readJsonSafe,
   runWithConcurrency,
-  walkFilesSafe,
+  statRegularFile,
+  walkFilesSafeAsync,
   type AdapterScanOptions,
   type ToolAdapter,
   type ToolScanSignal,
   type WalkFileEntry,
 } from "./types.js";
 
-const PARSER_VERSION = 2;
+const PARSER_VERSION = 3;
+const SKIP_DIRS = new Set(["tool-results", "memory", "tasks", "session-env", "file-history"]);
+
+function hasValidHookEntry(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const e = entry as Record<string, unknown>;
+  if (typeof e.command === "string" && e.command.trim().length > 0) return true;
+  if (Array.isArray(e.hooks)) {
+    return e.hooks.some((h) => {
+      if (!h || typeof h !== "object") return false;
+      const cmd = (h as Record<string, unknown>).command;
+      return typeof cmd === "string" && cmd.trim().length > 0;
+    });
+  }
+  return false;
+}
+
+function countValidHooks(hooksObj: unknown): number {
+  if (!hooksObj || typeof hooksObj !== "object" || Array.isArray(hooksObj)) return 0;
+  let total = 0;
+  for (const val of Object.values(hooksObj as Record<string, unknown>)) {
+    if (Array.isArray(val) && val.some(hasValidHookEntry)) total += 1;
+    else if (hasValidHookEntry(val)) total += 1;
+  }
+  return total;
+}
 
 function extractMcpServers(obj: unknown, signal: ToolScanSignal, seenNames: Set<string>): void {
   if (!obj || typeof obj !== "object") return;
   const servers = (obj as Record<string, unknown>).mcpServers;
   if (!servers || typeof servers !== "object" || Array.isArray(servers)) return;
-  for (const name of Object.keys(servers as Record<string, unknown>)) {
+  for (const [name, cfg] of Object.entries(servers as Record<string, unknown>)) {
     if (seenNames.has(name)) continue;
+    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) continue;
+    const rec = cfg as Record<string, unknown>;
+    const hasEndpoint =
+      (typeof rec.command === "string" && rec.command.trim().length > 0) ||
+      (typeof rec.url === "string" && rec.url.trim().length > 0);
+    if (!hasEndpoint) continue;
     seenNames.add(name);
     signal.harness.mcpRegistrations += 1;
     addMcpCategory(signal.harness.mcpCategories, categorizeMcpServer(name));
@@ -47,13 +80,13 @@ function resolveWorkerScript(): string | null {
 
 async function parseFilesWithWorkerPool(
   entries: WalkFileEntry[],
+  cutoffMs: number,
   nowMs: number,
   workerScript: string
 ): Promise<Map<string, ClaudeCachedFile>> {
   const cpuCount = typeof os.availableParallelism === "function" ? os.availableParallelism() : 4;
-  const workerCount = Math.min(4, Math.max(2, cpuCount - 1), Math.ceil(entries.length / 8));
+  const workerCount = Math.min(2, Math.max(1, cpuCount - 1), Math.ceil(entries.length / 8));
   const buckets: WalkFileEntry[][] = Array.from({ length: workerCount }, () => []);
-  // Greedy largest-first bin assignment for balanced worker finish times!
   const sorted = [...entries].sort((a, b) => b.size - a.size);
   const bucketBytes = new Array<number>(workerCount).fill(0);
   for (const e of sorted) {
@@ -66,30 +99,54 @@ async function parseFilesWithWorkerPool(
   }
 
   const outMap = new Map<string, ClaudeCachedFile>();
-  await Promise.all(
-    buckets
-      .filter((b) => b.length > 0)
-      .map(
+  const workers: Worker[] = [];
+  const activeBuckets = buckets.filter((b) => b.length > 0);
+
+  try {
+    await Promise.all(
+      activeBuckets.map(
         (bucket) =>
           new Promise<void>((resolve, reject) => {
+            let settled = false;
             const w = new Worker(workerScript, {
-              workerData: { files: bucket.map((x) => x.path), nowMs },
+              workerData: { files: bucket.map((x) => x.path), cutoffMs, nowMs },
+              resourceLimits: { maxOldGenerationSizeMb: 48, maxYoungGenerationSizeMb: 16 },
             });
+            workers.push(w);
+            const timer = setTimeout(() => {
+              if (!settled) {
+                settled = true;
+                reject(new Error("Claude worker timed out"));
+              }
+            }, 30_000);
+            timer.unref?.();
+
             w.once("message", (rows: Array<{ path: string; data: ClaudeCachedFile }>) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
               for (const r of rows) outMap.set(r.path, r.data);
-              w.terminate().catch(() => {});
               resolve();
             });
             w.once("error", (err) => {
-              w.terminate().catch(() => {});
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
               reject(err);
             });
             w.once("exit", (code) => {
-              if (code !== 0) reject(new Error(`Claude worker exited with ${code}`));
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              reject(new Error(`Claude worker exited (${code}) without sending results`));
             });
           })
       )
-  );
+    );
+  } finally {
+    await Promise.allSettled(workers.map((w) => w.terminate()));
+  }
+
   return outMap;
 }
 
@@ -121,14 +178,7 @@ export const claudeCodeAdapter: ToolAdapter = {
 
     const settings = readJsonSafe<Record<string, unknown>>(path.join(claudeDir, "settings.json"));
     if (settings) {
-      if (settings.hooks && typeof settings.hooks === "object") {
-        for (const v of Object.values(settings.hooks as Record<string, unknown>)) {
-          if (Array.isArray(v) && v.length > 0) signal.harness.hooks += 1;
-          else if (v && typeof v === "object" && Object.keys(v as Record<string, unknown>).length > 0) {
-            signal.harness.hooks += 1;
-          }
-        }
-      }
+      signal.harness.hooks += countValidHooks(settings.hooks);
       if (settings.enabledPlugins && typeof settings.enabledPlugins === "object") {
         signal.harness.plugins += Object.values(settings.enabledPlugins as Record<string, unknown>).filter(
           (v) => v === true
@@ -155,18 +205,17 @@ export const claudeCodeAdapter: ToolAdapter = {
         allowedExtensions: [".md"],
       });
       const projSettings = readJsonSafe<Record<string, unknown>>(path.join(projDir, ".claude", "settings.json"));
-      if (projSettings?.hooks && typeof projSettings.hooks === "object") {
-        for (const v of Object.values(projSettings.hooks as Record<string, unknown>)) {
-          if (Array.isArray(v) && v.length > 0) signal.harness.hooks += 1;
-        }
+      if (projSettings) {
+        signal.harness.hooks += countValidHooks(projSettings.hooks);
       }
     }
 
-    const walked = walkFilesSafe(projectsDir, {
+    const walked = await walkFilesSafeAsync(projectsDir, {
       maxDepth: 3,
       maxFiles: 1500,
       maxVisitedEntries: 15_000,
       minMtimeMs: opts.cutoffMs,
+      skipDirNames: SKIP_DIRS,
       matchName: (_full, name) => name.endsWith(".jsonl"),
     });
     signal.coverage.truncated ||= walked.truncated;
@@ -177,11 +226,12 @@ export const claudeCodeAdapter: ToolAdapter = {
       return signal;
     }
 
+    const windowKey = makeWindowKey(opts.cutoffMs, opts.nowMs);
     const perFileResults: ClaudeCachedFile[] = [];
     const uncached: WalkFileEntry[] = [];
 
     for (const entry of walked.files) {
-      const cached = opts.cache?.get<ClaudeCachedFile>(this.id, PARSER_VERSION, entry.path, entry);
+      const cached = opts.cache?.get<ClaudeCachedFile>(this.id, PARSER_VERSION, entry.path, entry, windowKey);
       if (cached) {
         perFileResults.push(cached);
       } else {
@@ -189,29 +239,41 @@ export const claudeCodeAdapter: ToolAdapter = {
       }
     }
 
+    const cacheIfStable = (entry: WalkFileEntry, data: ClaudeCachedFile) => {
+      if (data.readFailed) return;
+      const after = statRegularFile(entry.path);
+      if (after && after.size === entry.size && after.mtimeMs === entry.mtimeMs) {
+        opts.cache?.set(this.id, PARSER_VERSION, entry.path, entry, data, windowKey);
+      }
+    };
+
     if (uncached.length > 0) {
-      const workerScript = uncached.length >= 24 ? resolveWorkerScript() : null;
+      const cpuCount = typeof os.availableParallelism === "function" ? os.availableParallelism() : 2;
+      const workerScript = uncached.length >= 24 && cpuCount >= 2 ? resolveWorkerScript() : null;
+      const missing: WalkFileEntry[] = [];
       if (workerScript) {
         try {
-          const parsedMap = await parseFilesWithWorkerPool(uncached, opts.nowMs, workerScript);
+          const parsedMap = await parseFilesWithWorkerPool(uncached, opts.cutoffMs, opts.nowMs, workerScript);
           for (const entry of uncached) {
             const data = parsedMap.get(entry.path);
-            if (!data) continue;
-            opts.cache?.set(this.id, PARSER_VERSION, entry.path, entry, data);
-            perFileResults.push(data);
+            if (data) {
+              cacheIfStable(entry, data);
+              perFileResults.push(data);
+            } else {
+              missing.push(entry);
+            }
           }
         } catch {
-          // Graceful single-threaded fallback if worker creation is restricted.
-          await runWithConcurrency(uncached, opts.ioConcurrency ?? 6, async (entry) => {
-            const data = await parseClaudeFile(entry.path, opts.nowMs);
-            opts.cache?.set(this.id, PARSER_VERSION, entry.path, entry, data);
-            perFileResults.push(data);
-          });
+          missing.push(...uncached);
         }
       } else {
-        await runWithConcurrency(uncached, opts.ioConcurrency ?? 6, async (entry) => {
-          const data = await parseClaudeFile(entry.path, opts.nowMs);
-          opts.cache?.set(this.id, PARSER_VERSION, entry.path, entry, data);
+        missing.push(...uncached);
+      }
+
+      if (missing.length > 0) {
+        await runWithConcurrency(missing, opts.ioConcurrency ?? 6, async (entry) => {
+          const data = await parseClaudeFile(entry.path, opts.cutoffMs, opts.nowMs);
+          cacheIfStable(entry, data);
           perFileResults.push(data);
         });
       }
@@ -219,18 +281,22 @@ export const claudeCodeAdapter: ToolAdapter = {
 
     const cutoffIso = opts.cutoffMs > 0 ? new Date(opts.cutoffMs).toISOString().slice(0, 10) : "0000-01-01";
     const endIso = new Date(opts.nowMs).toISOString().slice(0, 10);
-    let hookEventsSeen = 0;
     const modeFlags = { agentic: false, plan: false, mcp: false, subagent: false };
 
     for (const f of perFileResults) {
       signal.coverage.skippedOversizedLines += f.oversizedLines;
       signal.coverage.undatedRecords += f.undatedRecords;
       if (f.readFailed) signal.coverage.skippedUnreadable += 1;
-      hookEventsSeen += f.hookEvents;
 
       const inWindow =
         f.startDate !== null ? f.activeDates.some((d) => d >= cutoffIso && d <= endIso) : false;
       if (!inWindow) continue;
+
+      if (f.isSubagent) {
+        signal.agentic.childSubagentRuns += 1;
+        if (f.modes.subagent) modeFlags.subagent = true;
+        continue;
+      }
 
       if (f.modes.agentic) modeFlags.agentic = true;
       if (f.modes.plan) modeFlags.plan = true;
@@ -263,11 +329,6 @@ export const claudeCodeAdapter: ToolAdapter = {
       signal.spectrum.unclassified += f.spectrum.unclassified;
       signal.agentic.totalToolCalls += f.toolCalls;
 
-      if (f.isSubagent) {
-        signal.agentic.childSubagentRuns += 1;
-        continue;
-      }
-
       const sessionDate = f.activeDates.find((d) => d >= cutoffIso && d <= endIso) ?? null;
       if (!sessionDate) continue;
 
@@ -293,7 +354,12 @@ export const claudeCodeAdapter: ToolAdapter = {
       signal.detected = true;
       signal.telemetryLevel = "direct";
       signal.reasonCode = signal.coverage.truncated ? "partial_scan" : "ok";
-      signal.modelTiers.unit = "turn";
+      const totalTiers =
+        signal.modelTiers.frontier +
+        signal.modelTiers.balanced +
+        signal.modelTiers.fast +
+        signal.modelTiers.unknown;
+      signal.modelTiers.unit = totalTiers > 0 ? "turn" : "none";
     } else if (
       signal.harness.instructionFiles > 0 ||
       signal.harness.customSkills > 0 ||
@@ -304,10 +370,6 @@ export const claudeCodeAdapter: ToolAdapter = {
       signal.detected = true;
       signal.telemetryLevel = "config_only";
       signal.reasonCode = "no_activity_in_window";
-    }
-
-    if (signal.harness.hooks === 0 && hookEventsSeen > 0) {
-      signal.harness.hooks = 1;
     }
 
     if (modeFlags.agentic) addUnique(signal.modes, "agentic");

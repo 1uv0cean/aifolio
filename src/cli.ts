@@ -106,7 +106,7 @@ function parseArgs(argv: string[]): CliArgs {
 
 function printHelp(): void {
   process.stdout.write(`
-aifolio v${CLI_VERSION} — Self-reported AI coding workflow portfolio CLI (Methodology v2.0)
+aifolio v${CLI_VERSION} — Self-reported AI coding workflow portfolio CLI (Methodology v2.1)
 
 Usage:
   aifolio [options]
@@ -114,7 +114,7 @@ Usage:
 Options:
   --publish              Sign in via GitHub Device Flow and publish aggregates to server
   --endpoint <url>       Override publish server HTTPS origin (default: ${DEFAULT_ENDPOINT})
-  --yes, -y              Skip interactive publish consent prompt
+  --yes, -y              Explicitly confirm publish consent (required for non-interactive --publish)
   --exclude-tool <id>    Exclude a tool locally BEFORE aggregation/upload (repeatable)
   --logout               Revoke remote CLI token (when online) and remove local credentials
   --no-cache             Disable incremental local aggregate cache for this run
@@ -125,7 +125,7 @@ Options:
   --period <window>      90d | 180d | 365d | all (default: 180d)
   --lang <en|ko>         Initial display language in HTML (default: en)
   --with-git             Include current-repo, all-author git commit/test ratio (unscored)
-  --show-cost            Include coarse token volume range bucket (hidden by default)
+  --show-cost            Include coarse largest-tool token bucket (hidden by default)
   -v, --version          Print version
   -h, --help             Show help
 `);
@@ -148,17 +148,25 @@ function saveLocalArtifacts(
   return { htmlPath, badgePath, jsonPath };
 }
 
-function printPublishDisclosure(endpoint: string, payload: ReturnType<typeof reduceSubmissionV2>, excluded: ToolId[]): void {
+function printPublishDisclosure(
+  endpoint: string,
+  submission: SubmissionV2,
+  payload: ReturnType<typeof reduceSubmissionV2>,
+  excluded: ToolId[]
+): void {
   process.stdout.write(`\n  Publish disclosure:\n`);
   process.stdout.write(`    Destination : ${endpoint}/api/aifolio-profile\n`);
-  process.stdout.write(`    Linked ID   : Your GitHub account (default visibility: public)\n`);
-  process.stdout.write(`    Data sent   : Anonymized daily session counts, tool modes, workflow ratios\n`);
-  process.stdout.write(`    Never sent  : Prompts, source code, file/repo paths, raw MCP names\n`);
+  process.stdout.write(`    Linked ID   : Your GitHub account (default visibility: public; indexed)\n`);
+  process.stdout.write(
+    `    Data sent   : Daily session dates/counts (${submission.windowStart}..${submission.windowEnd}), tool IDs/modes, harness counts, model-tier counts, workflow ratios, per-tool scan coverage${submission.gitCrossCheck ? ", current-repo all-author git stats" : ""}${submission.privacy.costAndTokensHidden ? "" : ", largest-tool token bucket"}\n`
+  );
+  process.stdout.write(`    Never sent  : Prompts, source code, file/repo paths, raw MCP names, emails\n`);
+  process.stdout.write(`    Retention   : CLI token lasts up to 90d; revoke all tokens or delete anytime in dashboard\n`);
   if (excluded.length > 0) {
-    process.stdout.write(`    Excluded    : ${excluded.join(", ")} (removed locally before upload)\n`);
+    process.stdout.write(`    Excluded    : ${excluded.join(", ")} (removed locally before aggregation/upload)\n`);
   }
   if (payload.eligibility.excludedMetadataTools.length > 0) {
-    process.stdout.write(`    Unscored    : ${payload.eligibility.excludedMetadataTools.join(", ")} (metadata only)\n`);
+    process.stdout.write(`    Unscored    : ${payload.eligibility.excludedMetadataTools.join(", ")} (metadata inventory only)\n`);
   }
   process.stdout.write("\n");
 }
@@ -169,18 +177,19 @@ async function runPublish(
   args: CliArgs
 ): Promise<void> {
   if (!args.yes) {
-    printPublishDisclosure(args.endpoint, payload, args.excludeTools);
-    if (process.stdin.isTTY) {
-      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-      try {
-        const confirm = (await rl.question(`  Upload aggregates to ${args.endpoint}? [y/N] > `)).trim().toLowerCase();
-        if (confirm !== "y" && confirm !== "yes") {
-          process.stdout.write("  Cancelled.\n\n");
-          return;
-        }
-      } finally {
-        rl.close();
+    printPublishDisclosure(args.endpoint, submission, payload, args.excludeTools);
+    if (!process.stdin.isTTY) {
+      throw new Error("Non-interactive publish requires --yes to explicitly confirm upload consent.");
+    }
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const confirm = (await rl.question(`  Upload aggregates to ${args.endpoint}? [y/N] > `)).trim().toLowerCase();
+      if (confirm !== "y" && confirm !== "yes") {
+        process.stdout.write("  Cancelled.\n\n");
+        return;
       }
+    } finally {
+      rl.close();
     }
   }
 
@@ -232,9 +241,16 @@ async function main(): Promise<void> {
     } else if (res.remoteRevoked) {
       process.stdout.write("Revoked remote CLI token and removed local credentials.\n");
     } else {
-      process.stdout.write("Removed local credentials (remote revocation unreachable; revoke in dashboard if needed).\n");
+      process.stdout.write(
+        "Removed local credentials (remote revocation unreachable; use 'Revoke all CLI tokens' in dashboard if needed).\n"
+      );
     }
     return;
+  }
+
+  // Fail fast BEFORE scanning or touching network when non-interactive publish lacks --yes!
+  if (args.publish && !args.yes && !process.stdin.isTTY) {
+    throw new Error("Non-interactive publish requires --yes to explicitly confirm upload consent.");
   }
 
   const startedAt = Date.now();
@@ -249,34 +265,22 @@ async function main(): Promise<void> {
   const windowStartIso = new Date(windowToStartMs(args.period, startedAt)).toISOString().slice(0, 10);
   const gitCrossCheck = args.withGit ? collectGitCrossCheck(process.cwd(), windowStartIso) : undefined;
 
-  const excludeSet = new Set<ToolId>(args.excludeTools);
-  const rawSubmission = buildSubmissionFromSignals(signals, {
+  const submission = buildSubmissionFromSignals(signals, {
     window: args.period,
     showCost: args.showCost,
     gitCrossCheck,
+    excludeTools: args.excludeTools,
     now,
-    scanCoverage: {
-      truncated: signals.some((s) => s.coverage.truncated),
-      skippedUnreadable: signals.reduce((a, s) => a + s.coverage.skippedUnreadable, 0),
-      skippedSymlinks: signals.reduce((a, s) => a + s.coverage.skippedSymlinks, 0),
-      skippedOversizedLines: signals.reduce((a, s) => a + s.coverage.skippedOversizedLines, 0),
-      skippedArchives: signals.reduce((a, s) => a + s.coverage.skippedArchives, 0),
-      undatedRecords: signals.reduce((a, s) => a + s.coverage.undatedRecords, 0),
+    workspaceScope: {
       projectDirsScanned: scanOpts.projectDirs.length,
       projectDirsCapped: scanOpts.projectDirsCapped,
     },
   });
-
-  // Apply local exclusion strictly BEFORE creating the upload submission and payload!
-  const filteredSubmission: SubmissionV2 = {
-    ...rawSubmission,
-    tools: rawSubmission.tools.filter((t) => !excludeSet.has(t.id)),
-  };
-  if (filteredSubmission.tools.length === 0) {
+  if (submission.tools.length === 0) {
     throw new Error("All tools were excluded locally; nothing to aggregate.");
   }
 
-  const payload = reduceSubmissionV2(filteredSubmission);
+  const payload = reduceSubmissionV2(submission);
   const elapsedMs = Date.now() - startedAt;
 
   if (args.json) {
@@ -287,7 +291,7 @@ async function main(): Promise<void> {
   process.stdout.write(formatTerminalSummary(payload, elapsedMs));
 
   if (args.publish) {
-    await runPublish(filteredSubmission, payload, args);
+    await runPublish(submission, payload, args);
     if (args.local) {
       const saved = saveLocalArtifacts(args.outDir, payload, args.lang);
       process.stdout.write(`  Also saved local copy: ${saved.htmlPath}\n\n`);
@@ -312,7 +316,7 @@ async function main(): Promise<void> {
       .trim()
       .toLowerCase();
     if (answer === "u") {
-      await runPublish(filteredSubmission, payload, args);
+      await runPublish(submission, payload, args);
     } else if (answer === "p") {
       process.stdout.write(`\n${JSON.stringify(payload, null, 2)}\n`);
     } else if (answer === "l" || answer === "") {

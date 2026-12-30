@@ -1,15 +1,18 @@
-import { assertPrivacyClean, bucketTokenVolume, computeContentDigest } from "./privacy.js";
+import { assertPrivacyClean, bucketTokenVolume, canonicalStringify, computeContentDigest } from "./privacy.js";
 import {
   CLI_VERSION,
   METHODOLOGY_VERSION,
+  MIN_AXIS_SAMPLES,
   MIN_DIRECT_DAYS_FOR_SCORE,
   MIN_DIRECT_SESSIONS_FOR_SCORE,
+  MIN_VERIFY_OUTCOME_COVERAGE,
   PayloadV2Schema,
   SCHEMA_VERSION,
   SubmissionV2Schema,
   TOOL_CATALOG,
   type ActivityBucket,
   type ArchetypeId,
+  type InstructionType,
   type McpCategory,
   type PayloadV2,
   type SubmissionV2,
@@ -26,10 +29,6 @@ function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
 }
 
-/**
- * Largest-remainder rounding guaranteeing integer percentages sum to exact 100
- * (or all 0 when the sum of inputs is 0). Deterministic tie-break by index.
- */
 export function largestRemainderPercents(counts: readonly number[]): number[] {
   const total = counts.reduce((acc, c) => acc + Math.max(0, c), 0);
   if (total <= 0) return counts.map(() => 0);
@@ -40,7 +39,7 @@ export function largestRemainderPercents(counts: readonly number[]): number[] {
     return { idx, floored, rem: raw - floored };
   });
 
-  let remaining = 100 - exact.reduce((acc, e) => acc + e.floored, 0);
+  const remaining = 100 - exact.reduce((acc, e) => acc + e.floored, 0);
   const byRem = [...exact].sort((a, b) => (b.rem !== a.rem ? b.rem - a.rem : a.idx - b.idx));
   for (let i = 0; i < remaining && i < byRem.length; i++) {
     byRem[i].floored += 1;
@@ -67,7 +66,7 @@ function buildActivityFromDaily(
   windowEnd: string
 ): PayloadV2["activity"] {
   const endMs = Date.parse(`${windowEnd}T00:00:00Z`);
-  const gridDays = 182; // 26 weeks
+  const gridDays = 182;
   const startGridMs = endMs - (gridDays - 1) * 86_400_000;
 
   const rawRows: Array<{ date: string; observed: boolean; sessions: number }> = [];
@@ -100,7 +99,6 @@ function buildActivityFromDaily(
     return { date, observed, level, sessions };
   });
 
-  // Active days & streaks strictly over observed dates in [windowStart, windowEnd].
   const windowSpanDays = Math.min(
     366,
     Math.max(1, Math.floor((endMs - Date.parse(`${windowStart}T00:00:00Z`)) / 86_400_000) + 1)
@@ -123,7 +121,6 @@ function buildActivityFromDaily(
     }
   }
 
-  // Current streak allows today (the last day) to still be in progress.
   let streakDays = 0;
   for (let i = orderedDates.length - 1; i >= 0; i--) {
     if (orderedDates[i].sessions > 0) streakDays += 1;
@@ -131,7 +128,6 @@ function buildActivityFromDaily(
     else break;
   }
 
-  // Only compare equal observed halves when the window covers at least 28 days and both halves have activity.
   let trendComparable = false;
   let trendDeltaPct: number | null = null;
   if (windowSpanDays >= 28) {
@@ -145,7 +141,7 @@ function buildActivityFromDaily(
   }
 
   return {
-    unit: "unique_sessions_started",
+    unit: "sessions_by_first_in_window_day",
     gridDays,
     activeDays,
     streakDays,
@@ -185,68 +181,23 @@ export interface ReduceOptions {
   excludeTools?: readonly ToolId[];
 }
 
+export function serializeCanonicalPayload(payload: PayloadV2): string {
+  return canonicalStringify(payload);
+}
+
 /**
  * Pure deterministic reducer from validated SubmissionV2 to closed PayloadV2.
- * Excluded tools are completely removed BEFORE calculating any count, share,
- * bucket, harness field, axis score, overall score, or contentDigest.
+ * - Excluded tools are removed BEFORE computing any metric, coverage counter, share, or digest.
+ * - All-tools-excluded emits a genuine empty projection (tools: []).
+ * - Metadata-only tools NEVER alter behavioral scores, direct shares, or harness score.
+ * - Scoring is strictly monotone and coverage-gated (no step-volume, tool-breadth, or unknown-outcome bonuses).
  */
 export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions = {}): PayloadV2 {
   const submission: SubmissionV2 = SubmissionV2Schema.parse(rawSubmission);
   const excludeSet = new Set<ToolId>(opts.excludeTools ?? []);
-
-  // Reconstruct visible tool list strictly from catalog without leaking excluded tool IDs.
   const visibleTools: ToolSubmission[] = submission.tools.filter((t) => !excludeSet.has(t.id));
 
-  // If every submitted tool was excluded, emit an honest absent placeholder for UI rendering.
-  const effectiveTools: ToolSubmission[] =
-    visibleTools.length > 0
-      ? visibleTools
-      : [
-          {
-            id: "claude-code",
-            telemetryLevel: "absent",
-            detected: false,
-            reasonCode: "no_activity_in_window",
-            sessions: 0,
-            dailySessions: [],
-            modes: [],
-            modelTiers: { frontier: 0, balanced: 0, fast: 0, unknown: 0, unit: "none" },
-            observed: {
-              available: false,
-              tasks: 0,
-              toolCalls: 0,
-              planModeTasks: 0,
-              subagentParentTasks: 0,
-              childSubagentRuns: 0,
-              editTasks: 0,
-              verifyAttemptedAfterLastEditTasks: 0,
-              verifyPassedAfterLastEditTasks: 0,
-              verifyUnknownOutcomeTasks: 0,
-              tokenTurns: 0,
-              cacheReadRatio: null,
-              tokenVolumeBucket: null,
-              spectrumCounts: {
-                feature: 0,
-                debug: 0,
-                testVerify: 0,
-                refactor: 0,
-                designReview: 0,
-                unclassified: 0,
-              },
-            },
-            harness: {
-              instructionFiles: 0,
-              instructionTypes: [],
-              customSkills: 0,
-              mcpCategories: [],
-              mcpRegistrations: 0,
-              hooks: 0,
-              plugins: 0,
-            },
-          },
-        ];
-
-  const sortedTools = [...effectiveTools].sort((a, b) => {
+  const sortedTools = [...visibleTools].sort((a, b) => {
     if (a.detected !== b.detected) return a.detected ? -1 : 1;
     if (a.telemetryLevel === "direct" && b.telemetryLevel !== "direct") return -1;
     if (a.telemetryLevel !== "direct" && b.telemetryLevel === "direct") return 1;
@@ -254,26 +205,45 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
     return a.id.localeCompare(b.id);
   });
 
-  const totalSessions = sortedTools.reduce((sum, t) => sum + t.sessions, 0);
   const directToolsList = sortedTools.filter((t) => t.telemetryLevel === "direct");
   const directActiveTools = directToolsList.filter((t) => t.sessions > 0);
   const metadataOnlyToolsList = sortedTools.filter((t) => t.telemetryLevel === "metadata_only");
   const directSessions = directToolsList.reduce((sum, t) => sum + t.sessions, 0);
+  const metadataSessions = metadataOnlyToolsList.reduce((sum, t) => sum + t.sessions, 0);
+  const totalSessions = directSessions;
   const detectedToolCount = sortedTools.filter((t) => t.detected).length;
 
-  // Shares computed with largest-remainder so visible shares sum to exact 100 (or 0).
-  const toolShares = largestRemainderPercents(sortedTools.map((t) => t.sessions));
+  const directShares = largestRemainderPercents(directToolsList.map((t) => t.sessions));
+  const shareByToolId = new Map<ToolId, number>();
+  directToolsList.forEach((t, idx) => shareByToolId.set(t.id, directShares[idx]));
 
-  // Harness aggregation across visible tools only (dedup enums).
-  const instructionTypes = new Set<string>();
-  const mcpCategories = new Set<McpCategory>();
-  let instructionFiles = 0;
-  let customSkills = 0;
-  let mcpRegistrations = 0;
-  let hooks = 0;
-  let plugins = 0;
+  const scanCoverage = {
+    truncated: sortedTools.some((t) => t.coverage.truncated),
+    skippedUnreadable: sortedTools.reduce((a, t) => a + t.coverage.skippedUnreadable, 0),
+    skippedSymlinks: sortedTools.reduce((a, t) => a + t.coverage.skippedSymlinks, 0),
+    skippedOversizedLines: sortedTools.reduce((a, t) => a + t.coverage.skippedOversizedLines, 0),
+    skippedArchives: sortedTools.reduce((a, t) => a + t.coverage.skippedArchives, 0),
+    undatedRecords: sortedTools.reduce((a, t) => a + t.coverage.undatedRecords, 0),
+    projectDirsScanned: submission.workspaceScope.projectDirsScanned,
+    projectDirsCapped: submission.workspaceScope.projectDirsCapped,
+  };
 
-  // Direct-telemetry aggregates ONLY (zero contribution from metadata_only/config_only/absent).
+  const directInstTypes = new Set<InstructionType>();
+  const directMcpCats = new Set<McpCategory>();
+  let directInstFiles = 0;
+  let directSkills = 0;
+  let directMcpRegs = 0;
+  let directHooks = 0;
+  let directPlugins = 0;
+
+  const invInstTypes = new Set<InstructionType>();
+  const invMcpCats = new Set<McpCategory>();
+  let invInstFiles = 0;
+  let invSkills = 0;
+  let invMcpRegs = 0;
+  let invHooks = 0;
+  let invPlugins = 0;
+
   let tasks = 0;
   let totalToolCalls = 0;
   let planModeTasks = 0;
@@ -288,9 +258,13 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
   let tokenTurnsTotal = 0;
   const tokenBuckets: TokenVolumeBucket[] = [];
 
-  // Model tier counts (prefer turn-level if any direct tool provides turn-level units, avoiding mixed units!).
-  const turnUnitTools = directToolsList.filter((t) => t.modelTiers.unit === "turn");
-  const tierSourceTools = turnUnitTools.length > 0 ? turnUnitTools : directToolsList.filter((t) => t.modelTiers.unit === "session");
+  const hasKnownTiers = (t: ToolSubmission) =>
+    t.modelTiers.frontier + t.modelTiers.balanced + t.modelTiers.fast > 0;
+  const turnUnitTools = directToolsList.filter((t) => t.modelTiers.unit === "turn" && hasKnownTiers(t));
+  const tierSourceTools =
+    turnUnitTools.length > 0
+      ? turnUnitTools
+      : directToolsList.filter((t) => t.modelTiers.unit === "session" && hasKnownTiers(t));
   let frontier = 0;
   let balanced = 0;
   let fast = 0;
@@ -305,26 +279,34 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
     unclassified: 0,
   };
 
-  const dailyCounts = new Map<string, number>();
   const directDailyCounts = new Map<string, number>();
 
   for (const t of sortedTools) {
-    t.harness.instructionTypes.forEach((it) => instructionTypes.add(it));
-    t.harness.mcpCategories.forEach((mc) => mcpCategories.add(mc));
-    instructionFiles += t.harness.instructionFiles;
-    customSkills += t.harness.customSkills;
-    mcpRegistrations += t.harness.mcpRegistrations;
-    hooks += t.harness.hooks;
-    plugins += t.harness.plugins;
-
-    for (const d of t.dailySessions) {
-      dailyCounts.set(d.date, (dailyCounts.get(d.date) ?? 0) + d.sessions);
-      if (t.telemetryLevel === "direct") {
-        directDailyCounts.set(d.date, (directDailyCounts.get(d.date) ?? 0) + d.sessions);
-      }
+    if (t.telemetryLevel === "direct") {
+      t.harness.instructionTypes.forEach((it) => directInstTypes.add(it));
+      t.harness.mcpCategories.forEach((mc) => directMcpCats.add(mc));
+      directInstFiles += t.harness.instructionFiles;
+      directSkills += t.harness.customSkills;
+      directMcpRegs += t.harness.mcpRegistrations;
+      directHooks += t.harness.hooks;
+      directPlugins += t.harness.plugins;
+    } else if (t.detected) {
+      t.harness.instructionTypes.forEach((it) => invInstTypes.add(it));
+      t.harness.mcpCategories.forEach((mc) => invMcpCats.add(mc));
+      invInstFiles += t.harness.instructionFiles;
+      invSkills += t.harness.customSkills;
+      invMcpRegs += t.harness.mcpRegistrations;
+      invHooks += t.harness.hooks;
+      invPlugins += t.harness.plugins;
     }
 
-    if (t.telemetryLevel !== "direct" || !t.observed.available) continue;
+    if (t.telemetryLevel !== "direct") continue;
+
+    for (const d of t.dailySessions) {
+      directDailyCounts.set(d.date, (directDailyCounts.get(d.date) ?? 0) + d.sessions);
+    }
+
+    if (!t.observed.available) continue;
 
     tasks += t.observed.tasks;
     totalToolCalls += t.observed.toolCalls;
@@ -358,60 +340,70 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
     fast += t.modelTiers.fast;
     unknownTier += t.modelTiers.unknown;
   }
+  if (tierSourceTools.length === 0) {
+    for (const t of directToolsList) {
+      unknownTier += t.modelTiers.unknown;
+    }
+  }
 
-  const activity = buildActivityFromDaily(dailyCounts, submission.windowStart, submission.windowEnd);
-  const directActivity = buildActivityFromDaily(directDailyCounts, submission.windowStart, submission.windowEnd);
+  const activity = buildActivityFromDaily(directDailyCounts, submission.windowStart, submission.windowEnd);
+  const endMs = Date.parse(`${submission.windowEnd}T00:00:00Z`);
+  const windowSpanDays = Math.min(
+    366,
+    Math.max(1, Math.floor((endMs - Date.parse(`${submission.windowStart}T00:00:00Z`)) / 86_400_000) + 1)
+  );
 
-  // Axis 1: Harness & Environment Design (25%) — structural verified nonempty config counts
+  // Axis 1: Harness (direct tools ONLY — adding metadata_only tools cannot alter harness score!)
   const harnessAvailable =
-    instructionFiles > 0 || customSkills > 0 || mcpRegistrations > 0 || hooks > 0 || plugins > 0;
+    directSessions > 0 &&
+    (directInstFiles > 0 || directSkills > 0 || directMcpRegs > 0 || directHooks > 0 || directPlugins > 0);
   const harnessScore = harnessAvailable
     ? clamp(
-        Math.min(28, instructionFiles * 5 + instructionTypes.size * 4) +
-          Math.min(24, customSkills * 4) +
-          Math.min(28, mcpCategories.size * 7 + Math.min(8, mcpRegistrations)) +
-          Math.min(20, hooks * 6 + plugins * 2)
+        Math.min(28, directInstFiles * 5 + directInstTypes.size * 4) +
+          Math.min(24, directSkills * 4) +
+          Math.min(28, directMcpCats.size * 7 + Math.min(8, directMcpRegs)) +
+          Math.min(20, directHooks * 6 + directPlugins * 2)
       )
     : null;
 
-  // Axis 2: Agentic Depth & Verification Discipline (25%) — direct telemetry ONLY, NO volume bonus gaming
-  const agenticAvailable = tasks > 0;
+  // Axis 2: Agentic Discipline — coverage-gated & strictly monotone (NO avgSteps bonus, NO 0.7 unknown credit!)
   const avgSteps = tasks > 0 ? Math.round((totalToolCalls / tasks) * 100) / 100 : null;
   const planRatio = tasks > 0 ? round3(planModeTasks / tasks) : null;
   const subagentParentRatio = tasks > 0 ? round3(subagentParentTasks / tasks) : null;
   const verifyAttemptedRatio = editTasks > 0 ? round3(verifyAttempted / editTasks) : null;
-  const verifyPassedRatio = editTasks > 0 ? round3(verifyPassed / editTasks) : null;
   const verifyOutcomeKnown = verifyAttempted - verifyUnknown;
+  const verifyOutcomeCoverage = verifyAttempted > 0 ? verifyOutcomeKnown / verifyAttempted : 1;
   const verifyOutcomeCoveragePct =
-    verifyAttempted > 0 ? clamp((verifyOutcomeKnown / verifyAttempted) * 100) : null;
+    verifyAttempted > 0 ? clamp(verifyOutcomeCoverage * 100) : null;
+  const verifyPassedRatio =
+    editTasks > 0 && verifyOutcomeCoverage >= MIN_VERIFY_OUTCOME_COVERAGE ? round3(verifyPassed / editTasks) : null;
 
-  // Score rewards planning, parent-level delegation, and verification after the FINAL edit
-  // (using passed ratio when outcomes are known, or discounted attempted signal otherwise).
-  const effectiveVerifySignal =
-    editTasks > 0
-      ? verifyOutcomeKnown > 0
-        ? verifyPassed / editTasks
-        : (verifyAttempted / editTasks) * 0.7
-      : 0;
-  const agenticScore = agenticAvailable
+  const agenticSampleOk =
+    tasks >= MIN_AXIS_SAMPLES &&
+    tasks >= Math.ceil(directSessions * 0.8) &&
+    (verifyAttempted === 0 || verifyOutcomeCoverage >= MIN_VERIFY_OUTCOME_COVERAGE);
+  const agenticScore = agenticSampleOk
     ? clamp(
-        Math.min(25, ((avgSteps ?? 0) / 10) * 25) +
-          Math.min(20, ((planRatio ?? 0) / 0.35) * 20) +
-          Math.min(20, ((subagentParentRatio ?? 0) / 0.25) * 20) +
-          Math.min(35, (effectiveVerifySignal / 0.65) * 35)
+        Math.min(30, ((planRatio ?? 0) / 0.35) * 30) +
+          Math.min(25, ((subagentParentRatio ?? 0) / 0.25) * 25) +
+          Math.min(45, ((editTasks > 0 ? verifyPassed / editTasks : 0) / 0.65) * 45)
       )
     : null;
 
-  // Axis 3: Context Efficiency (20%) — observed cache-read ratio ONLY (NO fabricated 35 base / focus heuristic!)
+  // Axis 3: Context Efficiency — requires >=30 turns AND >=80% turn-to-session coverage
   const tokenDataAvailable = tokenTurnsTotal > 0;
   const cacheHitRatio = tokenDataAvailable ? round3(weightedCacheSum / tokenTurnsTotal) : null;
-  const efficiencyScore =
-    tokenDataAvailable && cacheHitRatio !== null ? clamp((cacheHitRatio / 0.85) * 100) : null;
+  const efficiencySampleOk =
+    tokenDataAvailable &&
+    cacheHitRatio !== null &&
+    tokenTurnsTotal >= MIN_AXIS_SAMPLES &&
+    tokenTurnsTotal >= Math.ceil(directSessions * 0.8);
+  const efficiencyScore = efficiencySampleOk ? clamp((cacheHitRatio / 0.85) * 100) : null;
 
   const knownTiers = frontier + balanced + fast;
   const tierPcts = knownTiers > 0 ? largestRemainderPercents([frontier, balanced, fast]) : null;
 
-  // Axis 4: Engineering Work Spectrum (15%) — direct classified events only (NO Git credit, NO metadata heuristics!)
+  // Axis 4: Engineering Work Spectrum — requires >=30 classified events AND >=80% per-session volume
   const classifiedCounts = [
     specRaw.feature,
     specRaw.debug,
@@ -428,24 +420,29 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
     refactor: spectrumPcts[3],
     designReview: spectrumPcts[4],
   };
-  const spectrumAvailable = classifiedTotal > 0;
+  const spectrumAvailable =
+    classifiedTotal >= MIN_AXIS_SAMPLES && classifiedTotal >= Math.ceil(directSessions * 0.8);
   const unroundedProbs = classifiedCounts.map((c) => (classifiedTotal > 0 ? c / classifiedTotal : 0)).filter((p) => p > 0);
   const entropy = unroundedProbs.reduce((acc, p) => acc - p * Math.log(p), 0);
   const normalizedEntropy = Math.log(5) > 0 ? entropy / Math.log(5) : 0;
+  const rawTestPct = classifiedTotal > 0 ? (specRaw.testVerify / classifiedTotal) * 100 : 0;
+  const rawDebugPct = classifiedTotal > 0 ? (specRaw.debug / classifiedTotal) * 100 : 0;
+  const rawRefactorPct = classifiedTotal > 0 ? (specRaw.refactor / classifiedTotal) * 100 : 0;
   const spectrumScore = spectrumAvailable
     ? clamp(
         Math.min(68, normalizedEntropy * 68) +
-          Math.min(32, spectrum.testVerify * 1.2 + spectrum.debug * 0.45 + spectrum.refactor * 0.55)
+          Math.min(32, rawTestPct * 1.2 + rawDebugPct * 0.45 + rawRefactorPct * 0.55)
       )
     : null;
 
-  // Axis 5: Consistency & Active Rhythm (15%) — direct sessions/days ONLY (NO hybrid bonus!)
-  const consistencyAvailable = directSessions > 0;
+  // Axis 5: Consistency & Active Rhythm — NO multi-tool breadth bonus!
+  const consistencyAvailable =
+    directSessions >= MIN_DIRECT_SESSIONS_FOR_SCORE && activity.activeDays >= MIN_DIRECT_DAYS_FOR_SCORE;
+  const consistencyDayDenominator = Math.min(90, windowSpanDays);
   const consistencyScore = consistencyAvailable
     ? clamp(
-        Math.min(50, (directActivity.activeDays / 60) * 50) +
-          Math.min(25, (directActivity.longestStreak / 14) * 25) +
-          Math.min(25, directActiveTools.length * 8.5)
+        Math.min(65, (activity.activeDays / Math.max(1, consistencyDayDenominator)) * 65) +
+          Math.min(35, (activity.longestStreak / 14) * 35)
       )
     : null;
 
@@ -460,7 +457,7 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
   let insufficientReason: PayloadV2["eligibility"]["insufficientReason"] = "none";
   if (directSessions < MIN_DIRECT_SESSIONS_FOR_SCORE) {
     insufficientReason = "insufficient_direct_sessions";
-  } else if (directActivity.activeDays < MIN_DIRECT_DAYS_FOR_SCORE) {
+  } else if (activity.activeDays < MIN_DIRECT_DAYS_FOR_SCORE) {
     insufficientReason = "insufficient_active_days";
   } else if (availableAxesCount < 5) {
     insufficientReason = "missing_required_axis";
@@ -509,13 +506,13 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
       costAndTokensHidden: submission.privacy.costAndTokensHidden,
       mcpNamesAnonymized: true,
     },
-    scanCoverage: submission.scanCoverage,
+    scanCoverage,
     eligibility: {
       compositeEligible,
       minDirectSessions: MIN_DIRECT_SESSIONS_FOR_SCORE,
       minDirectActiveDays: MIN_DIRECT_DAYS_FOR_SCORE,
       directSessions,
-      directActiveDays: directActivity.activeDays,
+      directActiveDays: activity.activeDays,
       availableAxesCount,
       excludedMetadataTools: metadataOnlyToolsList.map((t) => t.id),
       insufficientReason,
@@ -524,6 +521,7 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
     overallScore,
     totalSessions,
     directSessions,
+    metadataSessions,
     detectedToolCount,
     totalAdapters: 8,
     axes: {
@@ -531,17 +529,17 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
         score: harnessScore,
         available: harnessAvailable,
         evidence: {
-          instructionFiles,
-          customSkills,
-          mcpCategories: ([...mcpCategories].sort() as McpCategory[]),
-          mcpRegistrations,
-          hooks,
-          plugins,
+          instructionFiles: directInstFiles,
+          customSkills: directSkills,
+          mcpCategories: [...directMcpCats].sort() as McpCategory[],
+          mcpRegistrations: directMcpRegs,
+          hooks: directHooks,
+          plugins: directPlugins,
         },
       },
       agentic: {
         score: agenticScore,
-        available: agenticAvailable,
+        available: agenticSampleOk,
         evidence: {
           observedTasks: tasks,
           avgStepsPerTask: avgSteps,
@@ -549,15 +547,16 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
           subagentParentPct: subagentParentRatio !== null ? clamp(subagentParentRatio * 100) : null,
           childSubagentRuns,
           verifyAttemptedPct: verifyAttemptedRatio !== null ? clamp(verifyAttemptedRatio * 100) : null,
-          verifyPassedPct: editTasks > 0 && verifyOutcomeKnown > 0 ? clamp((verifyPassed / editTasks) * 100) : null,
+          verifyPassedPct: verifyPassedRatio !== null ? clamp(verifyPassedRatio * 100) : null,
           verifyOutcomeCoveragePct,
         },
       },
       efficiency: {
         score: efficiencyScore,
-        available: tokenDataAvailable,
+        available: efficiencySampleOk,
         evidence: {
           cacheHitPct: cacheHitRatio !== null ? clamp(cacheHitRatio * 100) : null,
+          cacheHitMethod: "turn_weighted_tool_mean",
           tokenTurns: tokenTurnsTotal,
           tokenDataAvailable,
           frontierSharePct: tierPcts ? tierPcts[0] : null,
@@ -573,8 +572,8 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
           classifiedEvents: classifiedTotal,
           unclassifiedEvents: specRaw.unclassified,
           activeAreas,
-          testVerifyPct: spectrumAvailable ? spectrum.testVerify : null,
-          debugRefactorPct: spectrumAvailable ? spectrum.debug + spectrum.refactor : null,
+          testVerifyPct: classifiedTotal > 0 ? spectrum.testVerify : null,
+          debugRefactorPct: classifiedTotal > 0 ? spectrum.debug + spectrum.refactor : null,
         },
       },
       consistency: {
@@ -583,14 +582,14 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
         evidence: {
           directTools: directActiveTools.length,
           metadataOnlyTools: metadataOnlyToolsList.length,
-          directActiveDays: directActivity.activeDays,
-          longestStreak: directActivity.longestStreak,
-          trendComparable: directActivity.trendComparable,
-          trendDeltaPct: directActivity.trendDeltaPct,
+          directActiveDays: activity.activeDays,
+          longestStreak: activity.longestStreak,
+          trendComparable: activity.trendComparable,
+          trendDeltaPct: activity.trendDeltaPct,
         },
       },
     },
-    tools: sortedTools.map((t, i) => ({
+    tools: sortedTools.map((t) => ({
       id: t.id,
       name: TOOL_CATALOG[t.id].name,
       kind: TOOL_CATALOG[t.id].kind,
@@ -598,29 +597,40 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
       detected: t.detected,
       reasonCode: t.reasonCode,
       sessions: t.sessions,
-      share: toolShares[i],
+      share: shareByToolId.get(t.id) ?? 0,
       activeDays: t.dailySessions.length,
       modes: [...t.modes].sort(),
       modelTiers: t.modelTiers,
-      ...(t.skippedArchives !== undefined ? { skippedArchives: t.skippedArchives } : {}),
+      ...(t.coverage.skippedArchives > 0 ? { skippedArchives: t.coverage.skippedArchives } : {}),
     })),
     spectrum,
     efficiency: {
       cacheHitRatio,
+      cacheHitMethod: "turn_weighted_tool_mean",
       verifyAttemptedRatio,
-      verifyPassedRatio: editTasks > 0 && verifyOutcomeKnown > 0 ? verifyPassedRatio : null,
+      verifyPassedRatio,
       avgStepsPerTask: avgSteps,
       tokenDataAvailable,
       totalTokensBucket: submission.privacy.costAndTokensHidden ? null : combineBuckets(tokenBuckets),
+      totalTokensBucketKind: "largest_tool_bucket",
     },
     harness: {
-      instructionFiles,
-      instructionTypes: ([...instructionTypes].sort() as PayloadV2["harness"]["instructionTypes"]),
-      customSkills,
-      mcpCategories: ([...mcpCategories].sort() as McpCategory[]),
-      mcpRegistrations,
-      hooks,
-      plugins,
+      instructionFiles: directInstFiles,
+      instructionTypes: [...directInstTypes].sort() as InstructionType[],
+      customSkills: directSkills,
+      mcpCategories: [...directMcpCats].sort() as McpCategory[],
+      mcpRegistrations: directMcpRegs,
+      hooks: directHooks,
+      plugins: directPlugins,
+    },
+    inventoryHarness: {
+      instructionFiles: invInstFiles,
+      instructionTypes: [...invInstTypes].sort() as InstructionType[],
+      customSkills: invSkills,
+      mcpCategories: [...invMcpCats].sort() as McpCategory[],
+      mcpRegistrations: invMcpRegs,
+      hooks: invHooks,
+      plugins: invPlugins,
     },
     activity,
     ...(submission.gitCrossCheck ? { gitCrossCheck: submission.gitCrossCheck } : {}),
@@ -637,9 +647,15 @@ export function reduceSubmissionV2(rawSubmission: unknown, opts: ReduceOptions =
   return validated;
 }
 
-/**
- * Generates a mathematically consistent synthetic demo using the exact same V2 reducer.
- */
+const ZERO_COVERAGE = {
+  truncated: false,
+  skippedUnreadable: 0,
+  skippedSymlinks: 0,
+  skippedOversizedLines: 0,
+  skippedArchives: 0,
+  undatedRecords: 0,
+};
+
 export function buildSyntheticDemoSubmission(): SubmissionV2 {
   const windowEnd = "2026-12-30";
   const endMs = Date.parse(`${windowEnd}T00:00:00Z`);
@@ -686,13 +702,7 @@ export function buildSyntheticDemoSubmission(): SubmissionV2 {
       costAndTokensHidden: true,
       mcpNamesAnonymized: true,
     },
-    scanCoverage: {
-      truncated: false,
-      skippedUnreadable: 0,
-      skippedSymlinks: 0,
-      skippedOversizedLines: 0,
-      skippedArchives: 0,
-      undatedRecords: 0,
+    workspaceScope: {
       projectDirsScanned: 4,
       projectDirsCapped: false,
     },
@@ -731,6 +741,7 @@ export function buildSyntheticDemoSubmission(): SubmissionV2 {
           hooks: 3,
           plugins: 2,
         },
+        coverage: { ...ZERO_COVERAGE },
       },
       {
         id: "codex",
@@ -766,6 +777,7 @@ export function buildSyntheticDemoSubmission(): SubmissionV2 {
           hooks: 0,
           plugins: 0,
         },
+        coverage: { ...ZERO_COVERAGE },
       },
       {
         id: "antigravity",
@@ -801,6 +813,7 @@ export function buildSyntheticDemoSubmission(): SubmissionV2 {
           hooks: 0,
           plugins: 0,
         },
+        coverage: { ...ZERO_COVERAGE },
       },
       {
         id: "cursor",
@@ -836,6 +849,7 @@ export function buildSyntheticDemoSubmission(): SubmissionV2 {
           hooks: 0,
           plugins: 0,
         },
+        coverage: { ...ZERO_COVERAGE },
       },
       ...(["gemini-cli", "opencode", "copilot", "windsurf"] as const).map((id): ToolSubmission => ({
         id,
@@ -871,6 +885,7 @@ export function buildSyntheticDemoSubmission(): SubmissionV2 {
           hooks: 0,
           plugins: 0,
         },
+        coverage: { ...ZERO_COVERAGE },
       })),
     ],
   };

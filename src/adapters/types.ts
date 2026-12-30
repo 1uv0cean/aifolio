@@ -139,23 +139,20 @@ export function createEmptySignal(id: ToolId): ToolScanSignal {
   };
 }
 
-export function toDateBucket(rawTimestamp: unknown, nowMs = Date.now()): string | null {
-  if (rawTimestamp === null || rawTimestamp === undefined) return null;
-  let ms: number;
-  if (typeof rawTimestamp === "number") {
-    if (!Number.isFinite(rawTimestamp)) return null;
-    ms = rawTimestamp < 1e12 ? rawTimestamp * 1000 : rawTimestamp;
-  } else if (typeof rawTimestamp === "string") {
-    const parsed = Date.parse(rawTimestamp);
-    if (Number.isNaN(parsed)) return null;
-    ms = parsed;
-  } else {
-    return null;
-  }
-  if (ms < Date.UTC(2020, 0, 1) || ms > nowMs + 86_400_000) return null;
-  return new Date(ms).toISOString().slice(0, 10);
+export function makeWindowKey(cutoffMs: number, nowMs: number): string {
+  const startIso = cutoffMs > 0 ? new Date(cutoffMs).toISOString().slice(0, 10) : "0000-01-01";
+  const endIso = new Date(nowMs).toISOString().slice(0, 10);
+  return `${startIso}_${endIso}`;
 }
 
+export function toDateBucket(rawTimestamp: unknown, nowMs = Date.now()): string | null {
+  const ms = getTimestampMs(rawTimestamp, nowMs);
+  return ms === null ? null : new Date(ms).toISOString().slice(0, 10);
+}
+
+/**
+ * Strict timestamp parser rejecting future timestamps beyond nowMs.
+ */
 export function getTimestampMs(rawTimestamp: unknown, nowMs = Date.now()): number | null {
   if (rawTimestamp === null || rawTimestamp === undefined) return null;
   let ms: number;
@@ -169,20 +166,12 @@ export function getTimestampMs(rawTimestamp: unknown, nowMs = Date.now()): numbe
   } else {
     return null;
   }
-  if (ms < Date.UTC(2020, 0, 1) || ms > nowMs + 86_400_000) return null;
+  if (ms < Date.UTC(2020, 0, 1) || ms > nowMs) return null;
   return ms;
 }
 
 export function isUncPath(p: string): boolean {
   return p.startsWith("\\\\") || p.startsWith("//");
-}
-
-function isInsideRoot(candidateReal: string, rootReal: string): boolean {
-  const normCand = process.platform === "win32" ? candidateReal.toLowerCase() : candidateReal;
-  const normRoot = process.platform === "win32" ? rootReal.toLowerCase() : rootReal;
-  const sep = path.sep;
-  const rootWithSep = normRoot.endsWith(sep) ? normRoot : normRoot + sep;
-  return normCand === normRoot || normCand.startsWith(rootWithSep);
 }
 
 export function getIdeUserDir(opts: AdapterScanOptions, productFolder: string): string {
@@ -203,6 +192,17 @@ export function readJsonSafe<T = Record<string, unknown>>(filePath: string): T |
     if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 8 * 1024 * 1024) return null;
     const raw = fs.readFileSync(filePath, "utf8");
     return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function statRegularFile(filePath: string): { size: number; mtimeMs: number } | null {
+  try {
+    if (isUncPath(filePath)) return null;
+    const lst = fs.lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return null;
+    return { size: lst.size, mtimeMs: lst.mtimeMs };
   } catch {
     return null;
   }
@@ -282,9 +282,9 @@ export interface WalkFilesResult {
 
 /**
  * Bounded, symlink-safe filesystem traversal:
- * - Matches file names BEFORE calling lstatSync (cuts unnecessary Windows syscalls).
- * - Rejects symlinks / reparse-point escapes outside the canonical root.
- * - Sorts newest-first when capped so busy devs never suffer stale-only truncation.
+ * - Verifies rootDir with lstatSync + realpathSync once.
+ * - Rejects symlinks via Dirent.isSymbolicLink() without redundant per-directory realpathSync syscalls.
+ * - Matches file names before lstatSync and marks truncated=true on depth or entry-budget overflow.
  */
 export function walkFilesSafe(rootDir: string, opts: WalkFilesOptions): WalkFilesResult {
   const result: WalkFilesResult = {
@@ -295,7 +295,6 @@ export function walkFilesSafe(rootDir: string, opts: WalkFilesOptions): WalkFile
   };
   if (!rootDir || isUncPath(rootDir) || !fs.existsSync(rootDir)) return result;
 
-  let rootReal: string;
   try {
     const lst = fs.lstatSync(rootDir);
     if (lst.isSymbolicLink()) {
@@ -303,7 +302,7 @@ export function walkFilesSafe(rootDir: string, opts: WalkFilesOptions): WalkFile
       return result;
     }
     if (!lst.isDirectory()) return result;
-    rootReal = fs.realpathSync(rootDir);
+    fs.realpathSync(rootDir);
   } catch {
     result.skippedUnreadable += 1;
     return result;
@@ -315,22 +314,10 @@ export function walkFilesSafe(rootDir: string, opts: WalkFilesOptions): WalkFile
   const minMtimeMs = opts.minMtimeMs ?? 0;
   let visited = 0;
 
-  function visit(dir: string, depth: number, dirVerifiedReal: boolean): void {
-    if (depth > maxDepth || visited >= maxVisited) {
-      if (visited >= maxVisited) result.truncated = true;
+  function visit(dir: string, depth: number): void {
+    if (visited >= maxVisited) {
+      result.truncated = true;
       return;
-    }
-    if (!dirVerifiedReal) {
-      try {
-        const dirReal = fs.realpathSync(dir);
-        if (!isInsideRoot(dirReal, rootReal)) {
-          result.skippedSymlinks += 1;
-          return;
-        }
-      } catch {
-        result.skippedUnreadable += 1;
-        return;
-      }
     }
     let entries: fs.Dirent[];
     try {
@@ -353,7 +340,11 @@ export function walkFilesSafe(rootDir: string, opts: WalkFilesOptions): WalkFile
       if (entry.isDirectory()) {
         if (entry.name === "node_modules" || entry.name === ".git") continue;
         if (opts.skipDirNames && opts.skipDirNames.has(entry.name)) continue;
-        visit(fullPath, depth + 1, false);
+        if (depth >= maxDepth) {
+          result.truncated = true;
+          continue;
+        }
+        visit(fullPath, depth + 1);
       } else if (entry.isFile()) {
         if (!opts.matchName(fullPath, entry.name)) continue;
         try {
@@ -371,7 +362,133 @@ export function walkFilesSafe(rootDir: string, opts: WalkFilesOptions): WalkFile
     }
   }
 
-  visit(rootDir, 0, true);
+  visit(rootDir, 0);
+
+  if (result.files.length > maxFiles) {
+    result.files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    result.files = result.files.slice(0, maxFiles);
+    result.truncated = true;
+  }
+
+  return result;
+}
+
+/**
+ * Async, bounded, symlink-safe filesystem traversal so multiple adapters can
+ * overlap directory scans concurrently on libuv's I/O pool.
+ */
+export async function walkFilesSafeAsync(
+  rootDir: string,
+  opts: WalkFilesOptions
+): Promise<WalkFilesResult> {
+  const result: WalkFilesResult = {
+    files: [],
+    truncated: false,
+    skippedUnreadable: 0,
+    skippedSymlinks: 0,
+  };
+  if (!rootDir || isUncPath(rootDir)) return result;
+
+  try {
+    const lst = await fs.promises.lstat(rootDir);
+    if (lst.isSymbolicLink()) {
+      result.skippedSymlinks += 1;
+      return result;
+    }
+    if (!lst.isDirectory()) return result;
+    await fs.promises.realpath(rootDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      result.skippedUnreadable += 1;
+    }
+    return result;
+  }
+
+  const maxDepth = opts.maxDepth ?? 5;
+  const maxFiles = opts.maxFiles ?? 1500;
+  const maxVisited = opts.maxVisitedEntries ?? 12_000;
+  const minMtimeMs = opts.minMtimeMs ?? 0;
+  let visited = 0;
+
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+  let qIdx = 0;
+
+  const drainWorker = async () => {
+    while (qIdx < queue.length) {
+      if (visited >= maxVisited) {
+        result.truncated = true;
+        return;
+      }
+      const item = queue[qIdx++];
+      let entries: fs.Dirent[];
+      try {
+        entries = await fs.promises.readdir(item.dir, { withFileTypes: true });
+      } catch {
+        result.skippedUnreadable += 1;
+        continue;
+      }
+      const fileChecks: string[] = [];
+      for (const entry of entries) {
+        visited += 1;
+        if (visited > maxVisited) {
+          result.truncated = true;
+          return;
+        }
+        if (entry.isSymbolicLink()) {
+          result.skippedSymlinks += 1;
+          continue;
+        }
+        const fullPath = path.join(item.dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === "node_modules" || entry.name === ".git") continue;
+          if (opts.skipDirNames && opts.skipDirNames.has(entry.name)) continue;
+          if (item.depth >= maxDepth) {
+            result.truncated = true;
+            continue;
+          }
+          queue.push({ dir: fullPath, depth: item.depth + 1 });
+        } else if (entry.isFile()) {
+          if (!opts.matchName(fullPath, entry.name)) continue;
+          fileChecks.push(fullPath);
+        }
+      }
+      if (fileChecks.length > 0) {
+        await Promise.all(
+          fileChecks.map(async (fullPath) => {
+            try {
+              const lst = await fs.promises.lstat(fullPath);
+              if (lst.isSymbolicLink()) {
+                result.skippedSymlinks += 1;
+                return;
+              }
+              if (lst.mtimeMs < minMtimeMs) return;
+              result.files.push({ path: fullPath, size: lst.size, mtimeMs: lst.mtimeMs });
+            } catch {
+              result.skippedUnreadable += 1;
+            }
+          })
+        );
+      }
+    }
+  };
+
+  // Run up to 16 directory reads concurrently while queue grows dynamically.
+  const dirConcurrency = 16;
+  const active = new Set<Promise<void>>();
+  const launchMore = () => {
+    while (active.size < dirConcurrency && qIdx < queue.length && visited < maxVisited) {
+      const p = drainWorker().finally(() => {
+        active.delete(p);
+      });
+      active.add(p);
+    }
+  };
+  launchMore();
+  while (active.size > 0) {
+    await Promise.race(active);
+    launchMore();
+  }
 
   if (result.files.length > maxFiles) {
     result.files.sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -419,21 +536,22 @@ function bufferMatchesAny(buf: Buffer, matchers: readonly Buffer[]): boolean {
 
 /**
  * Byte-first streaming JSONL reader:
- * - Splits on raw 0x0A byte using reusable 512 KiB Buffer (no readline string churn).
- * - Checks exact Buffer markers BEFORE UTF-8 decoding and JSON.parse().
- * - Drains oversized lines (> maxLineBytes) without materializing huge strings.
- * - Handles CRLF, chunk boundaries, final unterminated lines, and multi-byte UTF-8.
+ * - Slices buffer strictly to `bytesRead` before searching LF so uninitialized bytes are never read.
+ * - Checks marker bytes before UTF-8 decode and JSON.parse().
+ * - Drains oversized lines (> maxLineBytes) without allocating huge strings.
  */
 export async function streamJsonlBytes(
   filePath: string,
   onRecord: (record: Record<string, unknown>) => void,
   opts: {
     byteMatchers?: readonly Buffer[];
+    byteFilter?: (lineBuf: Buffer) => boolean;
     maxLineBytes?: number;
   } = {}
 ): Promise<StreamJsonlStats> {
   const maxLineBytes = opts.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
   const byteMatchers = opts.byteMatchers;
+  const byteFilter = opts.byteFilter;
   const stats: StreamJsonlStats = { oversizedLines: 0, parseErrors: 0, readFailed: false };
 
   let handle: fs.promises.FileHandle | null = null;
@@ -448,6 +566,9 @@ export async function streamJsonlBytes(
       if (len === 0) return;
       const trimmed = len === lineBuf.length ? lineBuf : lineBuf.subarray(0, len);
       if (byteMatchers && byteMatchers.length > 0 && !bufferMatchesAny(trimmed, byteMatchers)) {
+        return;
+      }
+      if (byteFilter && !byteFilter(trimmed)) {
         return;
       }
       let parsed: unknown;
@@ -465,10 +586,11 @@ export async function streamJsonlBytes(
     for (;;) {
       const { bytesRead } = await handle.read(chunk, 0, CHUNK_BYTES, null);
       if (bytesRead === 0) break;
+      const view = chunk.subarray(0, bytesRead);
 
       let pos = 0;
       while (pos < bytesRead) {
-        const nl = chunk.indexOf(LF, pos);
+        const nl = view.indexOf(LF, pos);
         if (drainingOversized) {
           if (nl === -1) {
             pos = bytesRead;
@@ -479,7 +601,7 @@ export async function streamJsonlBytes(
           continue;
         }
 
-        if (nl === -1 || nl >= bytesRead) {
+        if (nl === -1) {
           const tailLen = bytesRead - pos;
           const totalLen = (carry ? carry.length : 0) + tailLen;
           if (totalLen > maxLineBytes) {
@@ -487,9 +609,9 @@ export async function streamJsonlBytes(
             carry = null;
             drainingOversized = true;
           } else if (carry) {
-            carry = Buffer.concat([carry, chunk.subarray(pos, bytesRead)]);
+            carry = Buffer.concat([carry, view.subarray(pos, bytesRead)]);
           } else {
-            carry = Buffer.from(chunk.subarray(pos, bytesRead));
+            carry = Buffer.from(view.subarray(pos, bytesRead));
           }
           pos = bytesRead;
           break;
@@ -502,14 +624,14 @@ export async function streamJsonlBytes(
             stats.oversizedLines += 1;
             carry = null;
           } else {
-            const combined = segLen > 0 ? Buffer.concat([carry, chunk.subarray(pos, nl)]) : carry;
+            const combined = segLen > 0 ? Buffer.concat([carry, view.subarray(pos, nl)]) : carry;
             carry = null;
             processCompleteLine(combined);
           }
         } else if (segLen > maxLineBytes) {
           stats.oversizedLines += 1;
         } else if (segLen > 0) {
-          processCompleteLine(chunk.subarray(pos, nl));
+          processCompleteLine(view.subarray(pos, nl));
         }
         pos = nl + 1;
       }
@@ -523,7 +645,6 @@ export async function streamJsonlBytes(
       }
     }
   } catch (err) {
-    // Propagate unexpected callback exceptions; only treat I/O failures as readFailed.
     const code = (err as NodeJS.ErrnoException)?.code;
     if (typeof code === "string") {
       stats.readFailed = true;

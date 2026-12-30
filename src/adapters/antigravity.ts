@@ -7,16 +7,20 @@ import {
   countNonEmptyEntries,
   createEmptySignal,
   getTimestampMs,
+  makeWindowKey,
   readJsonSafe,
   runWithConcurrency,
+  statRegularFile,
   streamJsonlBytes,
-  walkFilesSafe,
+  walkFilesSafeAsync,
   type AdapterScanOptions,
   type ToolAdapter,
   type ToolScanSignal,
 } from "./types.js";
 
-const PARSER_VERSION = 2;
+const PARSER_VERSION = 3;
+const MAX_DIRECT_CANDIDATES = 1000;
+const MAX_DIRECT_VISITED = 4000;
 
 const BYTE_MATCHERS = [
   Buffer.from("PLANNER_RESPONSE"),
@@ -48,7 +52,17 @@ interface AgyCachedFile {
     unclassified: number;
   };
   oversizedLines: number;
+  undatedRecords: number;
   readFailed: boolean;
+}
+
+function isRealDir(dirPath: string): boolean {
+  try {
+    const lst = fs.lstatSync(dirPath);
+    return !lst.isSymbolicLink() && lst.isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 export const antigravityAdapter: ToolAdapter = {
@@ -80,37 +94,61 @@ export const antigravityAdapter: ToolAdapter = {
       });
     }
 
-    // Directly check known <session>/brain/<conv>/.system_generated/logs/transcript.jsonl paths first
-    // (and fall back to bounded walk) instead of enumerating thousands of step/artifact files.
-    const directCandidates: Array<{ path: string; size: number; mtimeMs: number }> = [];
-    const probeTranscript = (logFile: string) => {
+    const candidatesByReal = new Map<string, { path: string; size: number; mtimeMs: number }>();
+    let directVisited = 0;
+    let directTruncated = false;
+
+    const addCandidate = (logFile: string) => {
+      if (candidatesByReal.size >= MAX_DIRECT_CANDIDATES) {
+        directTruncated = true;
+        return;
+      }
       try {
         const lst = fs.lstatSync(logFile);
         if (!lst.isFile() || lst.isSymbolicLink() || lst.mtimeMs < opts.cutoffMs) return;
-        directCandidates.push({ path: logFile, size: lst.size, mtimeMs: lst.mtimeMs });
+        const real = fs.realpathSync(logFile);
+        const key = process.platform === "win32" ? real.toLowerCase() : real;
+        if (!candidatesByReal.has(key)) {
+          candidatesByReal.set(key, { path: logFile, size: lst.size, mtimeMs: lst.mtimeMs });
+        }
       } catch {
-        // No transcript at this path.
+        // Missing or unreadable transcript.
       }
     };
-    if (fs.existsSync(orcaAgySessions)) {
+
+    const probeGeneratedLogs = (baseDir: string) => {
+      const sysGen = path.join(baseDir, ".system_generated");
+      if (!isRealDir(sysGen)) return;
+      const logsDir = path.join(sysGen, "logs");
+      if (!isRealDir(logsDir)) return;
+      addCandidate(path.join(logsDir, "transcript.jsonl"));
+    };
+
+    if (fs.existsSync(orcaAgySessions) && isRealDir(orcaAgySessions)) {
       try {
-        const lstRoot = fs.lstatSync(orcaAgySessions);
-        if (!lstRoot.isSymbolicLink() && lstRoot.isDirectory()) {
-          for (const sess of fs.readdirSync(orcaAgySessions, { withFileTypes: true })) {
-            if (!sess.isDirectory() || sess.isSymbolicLink()) continue;
-            const sessDir = path.join(orcaAgySessions, sess.name);
-            probeTranscript(path.join(sessDir, ".system_generated", "logs", "transcript.jsonl"));
-            const brainDir = path.join(sessDir, "brain");
-            try {
-              const bLst = fs.lstatSync(brainDir);
-              if (bLst.isSymbolicLink() || !bLst.isDirectory()) continue;
-              for (const conv of fs.readdirSync(brainDir, { withFileTypes: true })) {
-                if (!conv.isDirectory() || conv.isSymbolicLink()) continue;
-                probeTranscript(path.join(brainDir, conv.name, ".system_generated", "logs", "transcript.jsonl"));
+        for (const sess of fs.readdirSync(orcaAgySessions, { withFileTypes: true })) {
+          directVisited += 1;
+          if (directVisited > MAX_DIRECT_VISITED) {
+            directTruncated = true;
+            break;
+          }
+          if (!sess.isDirectory() || sess.isSymbolicLink()) continue;
+          const sessDir = path.join(orcaAgySessions, sess.name);
+          probeGeneratedLogs(sessDir);
+          const brainDir = path.join(sessDir, "brain");
+          if (!isRealDir(brainDir)) continue;
+          try {
+            for (const conv of fs.readdirSync(brainDir, { withFileTypes: true })) {
+              directVisited += 1;
+              if (directVisited > MAX_DIRECT_VISITED) {
+                directTruncated = true;
+                break;
               }
-            } catch {
-              // No brain dir for this session.
+              if (!conv.isDirectory() || conv.isSymbolicLink()) continue;
+              probeGeneratedLogs(path.join(brainDir, conv.name));
             }
+          } catch {
+            signal.coverage.skippedUnreadable += 1;
           }
         }
       } catch {
@@ -118,25 +156,38 @@ export const antigravityAdapter: ToolAdapter = {
       }
     }
 
-    const walked =
-      directCandidates.length > 0
-        ? { files: directCandidates, truncated: false, skippedUnreadable: 0, skippedSymlinks: 0 }
-        : walkFilesSafe(orcaAgySessions, {
-            maxDepth: 6,
-            maxFiles: 1000,
-            maxVisitedEntries: 6_000,
-            minMtimeMs: opts.cutoffMs,
-            skipDirNames: new Set(["builtin", "mcp", "scratch", "artifacts", "tasks", "steps"]),
-            matchName: (_full, name) => name === "transcript.jsonl",
-          });
-    signal.coverage.truncated ||= walked.truncated;
+    // Also run bounded fallback walk and merge deduplicated by canonical realpath!
+    const walked = await walkFilesSafeAsync(orcaAgySessions, {
+      maxDepth: 6,
+      maxFiles: 1000,
+      maxVisitedEntries: 6_000,
+      minMtimeMs: opts.cutoffMs,
+      skipDirNames: new Set([
+        "builtin",
+        "mcp",
+        "scratch",
+        "artifacts",
+        "tasks",
+        "steps",
+        "browser_recordings",
+        "knowledge",
+        "media",
+        "code_tracker",
+      ]),
+      matchName: (_full, name) => name === "transcript.jsonl",
+    });
+    for (const f of walked.files) addCandidate(f.path);
+
+    signal.coverage.truncated ||= directTruncated || walked.truncated;
     signal.coverage.skippedUnreadable += walked.skippedUnreadable;
     signal.coverage.skippedSymlinks += walked.skippedSymlinks;
 
+    const allFiles = [...candidatesByReal.values()];
+    const windowKey = makeWindowKey(opts.cutoffMs, opts.nowMs);
     const perFileResults: AgyCachedFile[] = [];
 
-    await runWithConcurrency(walked.files, opts.ioConcurrency ?? 6, async (entry) => {
-      const cached = opts.cache?.get<AgyCachedFile>(this.id, PARSER_VERSION, entry.path, entry);
+    await runWithConcurrency(allFiles, opts.ioConcurrency ?? 6, async (entry) => {
+      const cached = opts.cache?.get<AgyCachedFile>(this.id, PARSER_VERSION, entry.path, entry, windowKey);
       if (cached) {
         perFileResults.push(cached);
         return;
@@ -144,6 +195,7 @@ export const antigravityAdapter: ToolAdapter = {
 
       const dates = new Set<string>();
       const seenCalls = new Set<string>();
+      let lineSeq = 0;
 
       const fileData: AgyCachedFile = {
         activeDates: [],
@@ -160,21 +212,27 @@ export const antigravityAdapter: ToolAdapter = {
         tiers: { frontier: 0, balanced: 0, fast: 0, unknown: 0 },
         spectrum: { feature: 0, debug: 0, testVerify: 0, refactor: 0, designReview: 0, unclassified: 0 },
         oversizedLines: 0,
+        undatedRecords: 0,
         readFailed: false,
       };
 
       const stats = await streamJsonlBytes(
         entry.path,
         (rec) => {
+          lineSeq += 1;
           const tsMs = getTimestampMs(rec.created_at ?? rec.timestamp, opts.nowMs);
-          if (tsMs !== null) {
-            dates.add(new Date(tsMs).toISOString().slice(0, 10));
+          if (tsMs === null) {
+            fileData.undatedRecords += 1;
+            return;
           }
+          if (tsMs < opts.cutoffMs || tsMs > opts.nowMs) return;
+
+          dates.add(new Date(tsMs).toISOString().slice(0, 10));
 
           const t = typeof rec.type === "string" ? rec.type.toUpperCase() : "";
-          const stepIndex = typeof rec.step_index === "number" ? rec.step_index : -1;
+          const hasStep = typeof rec.step_index === "number" && Number.isInteger(rec.step_index) && rec.step_index >= 0;
+          const stepKey = hasStep ? `s:${rec.step_index}` : `l:${lineSeq}`;
 
-          // Real Orca/Antigravity schema: PLANNER_RESPONSE carries model, tokens, and tool_calls[].
           if (t === "PLANNER_RESPONSE") {
             fileData.hasActivity = true;
             if (typeof rec.model === "string") {
@@ -196,7 +254,8 @@ export const antigravityAdapter: ToolAdapter = {
                 const c = call as Record<string, unknown>;
                 const name = typeof c.name === "string" ? c.name : "";
                 if (!name) return;
-                const callKey = typeof c.id === "string" ? `id:${c.id}` : `step:${stepIndex}:${idx}:${name}`;
+                // Distinct key per line when step_index and call id are absent so records never collapse!
+                const callKey = typeof c.id === "string" ? `id:${c.id}` : `${stepKey}:${idx}:${name}`;
                 if (seenCalls.has(callKey)) return;
                 seenCalls.add(callKey);
                 fileData.toolCalls += 1;
@@ -238,10 +297,9 @@ export const antigravityAdapter: ToolAdapter = {
             return;
           }
 
-          // Legacy synthetic transcript event compatibility.
           if (t.includes("TOOL") || t.includes("CALL")) {
             fileData.hasActivity = true;
-            const callKey = `legacy:${stepIndex}:${t}`;
+            const callKey = `legacy:${stepKey}:${t}`;
             if (!seenCalls.has(callKey)) {
               seenCalls.add(callKey);
               fileData.toolCalls += 1;
@@ -260,7 +318,12 @@ export const antigravityAdapter: ToolAdapter = {
       fileData.oversizedLines = stats.oversizedLines;
       fileData.readFailed = stats.readFailed;
 
-      opts.cache?.set(this.id, PARSER_VERSION, entry.path, entry, fileData);
+      if (!fileData.readFailed) {
+        const after = statRegularFile(entry.path);
+        if (after && after.size === entry.size && after.mtimeMs === entry.mtimeMs) {
+          opts.cache?.set(this.id, PARSER_VERSION, entry.path, entry, fileData, windowKey);
+        }
+      }
       perFileResults.push(fileData);
     });
 
@@ -272,6 +335,7 @@ export const antigravityAdapter: ToolAdapter = {
 
     for (const f of perFileResults) {
       signal.coverage.skippedOversizedLines += f.oversizedLines;
+      signal.coverage.undatedRecords += f.undatedRecords;
       if (f.readFailed) signal.coverage.skippedUnreadable += 1;
       if (!f.hasActivity) continue;
       const sessionDate = f.activeDates.find((d) => d >= cutoffIso && d <= endIso) ?? null;
@@ -323,13 +387,17 @@ export const antigravityAdapter: ToolAdapter = {
       signal.detected = true;
       signal.telemetryLevel = "direct";
       signal.reasonCode = signal.coverage.truncated ? "partial_scan" : "ok";
-      signal.modelTiers.unit = "turn";
+      const totalTiers =
+        signal.modelTiers.frontier +
+        signal.modelTiers.balanced +
+        signal.modelTiers.fast +
+        signal.modelTiers.unknown;
+      signal.modelTiers.unit = totalTiers > 0 ? "turn" : "none";
       addUnique(signal.modes, "workflows");
       if (sawSubagent) addUnique(signal.modes, "subagent");
       if (sawTools) addUnique(signal.modes, "tool_use");
       if (sawPlan) addUnique(signal.modes, "plan");
     } else if (fs.existsSync(agyDir) || signal.harness.mcpRegistrations > 0) {
-      // Standalone brain folders alone are inventory only — zero fabricated tier/spectrum credit!
       signal.detected = true;
       signal.telemetryLevel = "config_only";
       signal.reasonCode = "no_activity_in_window";

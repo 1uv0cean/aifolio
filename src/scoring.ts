@@ -3,13 +3,14 @@ import { reduceSubmissionV2 } from "./reducer.js";
 import {
   CLI_VERSION,
   METHODOLOGY_VERSION,
+  TOOL_CATALOG,
   type GitCrossCheck,
   type PayloadV2,
-  type ScanCoverage,
   type SubmissionV2,
   type ToolId,
   type ToolSubmission,
   type WindowOption,
+  type WorkspaceScope,
 } from "./schema.js";
 import type { ToolScanSignal } from "./adapters/types.js";
 
@@ -21,7 +22,7 @@ export interface ComputePortfolioOptions {
   now?: Date;
   windowStartIso?: string;
   windowEndIso?: string;
-  scanCoverage?: ScanCoverage;
+  workspaceScope?: WorkspaceScope;
 }
 
 export function buildSubmissionFromSignals(
@@ -31,6 +32,10 @@ export function buildSubmissionFromSignals(
   const now = opts.now ?? new Date();
   const windowEnd = opts.windowEndIso ?? now.toISOString().slice(0, 10);
   const endMs = Date.parse(`${windowEnd}T00:00:00Z`);
+
+  // Apply local exclusion BEFORE computing `all` windowStart so excluded tools cannot shift dates!
+  const excludeSet = new Set<ToolId>(opts.excludeTools ?? []);
+  const activeSignals = signals.filter((s) => !excludeSet.has(s.id));
 
   let windowStart: string;
   if (opts.windowStartIso) {
@@ -42,11 +47,12 @@ export function buildSubmissionFromSignals(
   } else if (opts.window === "365d") {
     windowStart = new Date(endMs - 364 * 86_400_000).toISOString().slice(0, 10);
   } else {
-    // "all": earliest observed direct date within 366 days, else 365d ago.
     let earliest = new Date(endMs - 364 * 86_400_000).toISOString().slice(0, 10);
-    for (const s of signals) {
+    const minAllowed = new Date(endMs - 365 * 86_400_000).toISOString().slice(0, 10);
+    for (const s of activeSignals) {
+      if (s.telemetryLevel !== "direct") continue;
       for (const d of Object.keys(s.activeDates)) {
-        if (d < earliest && d >= new Date(endMs - 365 * 86_400_000).toISOString().slice(0, 10)) {
+        if (d < earliest && d >= minAllowed && d <= windowEnd) {
           earliest = d;
         }
       }
@@ -54,27 +60,23 @@ export function buildSubmissionFromSignals(
     windowStart = earliest;
   }
 
-  let skippedUnreadable = 0;
-  let skippedSymlinks = 0;
-  let skippedOversizedLines = 0;
-  let skippedArchives = 0;
-  let undatedRecords = 0;
-  let truncated = false;
-
-  const tools: ToolSubmission[] = signals.map((s) => {
-    skippedUnreadable += s.coverage.skippedUnreadable;
-    skippedSymlinks += s.coverage.skippedSymlinks;
-    skippedOversizedLines += s.coverage.skippedOversizedLines;
-    skippedArchives += s.coverage.skippedArchives;
-    undatedRecords += s.coverage.undatedRecords;
-    if (s.coverage.truncated) truncated = true;
-
+  const tools: ToolSubmission[] = activeSignals.map((s) => {
+    const cap = TOOL_CATALOG[s.id];
     const dailySessions = Object.entries(s.activeDates)
       .filter(([date, count]) => date >= windowStart && date <= windowEnd && count > 0)
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([date, sessions]) => ({ date, sessions: Math.min(10_000, Math.round(sessions)) }));
 
-    const isDirect = s.telemetryLevel === "direct";
+    const directCount = dailySessions.reduce((acc, d) => acc + d.sessions, 0);
+    const isDirect = cap.directCapable && s.telemetryLevel === "direct" && directCount > 0;
+    const effectiveLevel = isDirect
+      ? "direct"
+      : s.telemetryLevel === "direct"
+        ? s.detected
+          ? "config_only"
+          : "absent"
+        : s.telemetryLevel;
+
     const totalPromptTokens = s.tokenUsage.inputTokens + s.tokenUsage.cacheReadTokens + s.tokenUsage.cacheCreationTokens;
     const cacheReadRatio =
       isDirect && s.tokenUsage.available && totalPromptTokens > 0
@@ -83,14 +85,33 @@ export function buildSubmissionFromSignals(
     const totalAllTokens = totalPromptTokens + s.tokenUsage.outputTokens;
     const tokenTurns = isDirect && s.tokenUsage.available && totalPromptTokens > 0 ? s.tokenUsage.turns : 0;
 
+    const boundedTasks = isDirect ? Math.min(s.agentic.tasks, directCount) : 0;
+    const boundedToolCalls = isDirect ? s.agentic.totalToolCalls : 0;
+    const observedAvailable = isDirect && (boundedTasks > 0 || tokenTurns > 0);
+    const boundedEdit = observedAvailable ? Math.min(s.agentic.editTasks, boundedTasks) : 0;
+    const boundedVerAtt = observedAvailable ? Math.min(s.agentic.verifyAttemptedAfterLastEditTasks, boundedEdit) : 0;
+    const boundedVerPass = observedAvailable ? Math.min(s.agentic.verifyPassedAfterLastEditTasks, boundedVerAtt) : 0;
+    const boundedVerUnk = observedAvailable
+      ? Math.min(s.agentic.verifyUnknownOutcomeTasks, Math.max(0, boundedVerAtt - boundedVerPass))
+      : 0;
+
+    const hasHarness =
+      s.harness.instructionFiles > 0 ||
+      s.harness.customSkills > 0 ||
+      s.harness.mcpRegistrations > 0 ||
+      s.harness.hooks > 0 ||
+      s.harness.plugins > 0;
+
+    const detected = effectiveLevel !== "absent";
+
     return {
       id: s.id,
-      telemetryLevel: s.telemetryLevel,
-      detected: s.detected,
-      reasonCode: s.reasonCode,
-      sessions: isDirect ? dailySessions.reduce((acc, d) => acc + d.sessions, 0) : s.sessions,
+      telemetryLevel: effectiveLevel,
+      detected,
+      reasonCode: effectiveLevel === "absent" ? "not_installed" : s.reasonCode,
+      sessions: isDirect ? directCount : effectiveLevel === "metadata_only" ? s.sessions : 0,
       dailySessions: isDirect ? dailySessions : [],
-      modes: [...new Set(s.modes)],
+      modes: detected ? [...new Set(s.modes)] : [],
       modelTiers: isDirect
         ? {
             frontier: s.modelTiers.frontier,
@@ -100,45 +121,32 @@ export function buildSubmissionFromSignals(
             unit: s.modelTiers.unit,
           }
         : { frontier: 0, balanced: 0, fast: 0, unknown: 0, unit: "none" },
-      observed: isDirect
+      observed: observedAvailable
         ? {
-            available: s.agentic.tasks > 0 || tokenTurns > 0,
-            tasks: s.agentic.tasks,
-            toolCalls: s.agentic.totalToolCalls,
-            planModeTasks: Math.min(s.agentic.planModeTasks, s.agentic.tasks),
-            subagentParentTasks: Math.min(s.agentic.subagentParentTasks, s.agentic.tasks),
+            available: true,
+            tasks: boundedTasks,
+            toolCalls: boundedToolCalls,
+            planModeTasks: Math.min(s.agentic.planModeTasks, boundedTasks),
+            subagentParentTasks: Math.min(s.agentic.subagentParentTasks, boundedTasks),
             childSubagentRuns: s.agentic.childSubagentRuns,
-            editTasks: Math.min(s.agentic.editTasks, s.agentic.tasks),
-            verifyAttemptedAfterLastEditTasks: Math.min(
-              s.agentic.verifyAttemptedAfterLastEditTasks,
-              Math.min(s.agentic.editTasks, s.agentic.tasks)
-            ),
-            verifyPassedAfterLastEditTasks: Math.min(
-              s.agentic.verifyPassedAfterLastEditTasks,
-              Math.min(s.agentic.verifyAttemptedAfterLastEditTasks, Math.min(s.agentic.editTasks, s.agentic.tasks))
-            ),
-            verifyUnknownOutcomeTasks: Math.min(
-              s.agentic.verifyUnknownOutcomeTasks,
-              Math.max(
-                0,
-                Math.min(s.agentic.verifyAttemptedAfterLastEditTasks, Math.min(s.agentic.editTasks, s.agentic.tasks)) -
-                  Math.min(
-                    s.agentic.verifyPassedAfterLastEditTasks,
-                    Math.min(s.agentic.verifyAttemptedAfterLastEditTasks, Math.min(s.agentic.editTasks, s.agentic.tasks))
-                  )
-              )
-            ),
+            editTasks: boundedEdit,
+            verifyAttemptedAfterLastEditTasks: boundedVerAtt,
+            verifyPassedAfterLastEditTasks: boundedVerPass,
+            verifyUnknownOutcomeTasks: boundedVerUnk,
             tokenTurns,
             cacheReadRatio: tokenTurns > 0 ? cacheReadRatio : null,
             tokenVolumeBucket: opts.showCost && tokenTurns > 0 ? bucketTokenVolume(totalAllTokens) : null,
-            spectrumCounts: {
-              feature: s.spectrum.feature,
-              debug: s.spectrum.debug,
-              testVerify: s.spectrum.testVerify,
-              refactor: s.spectrum.refactor,
-              designReview: s.spectrum.designReview,
-              unclassified: s.spectrum.unclassified,
-            },
+            spectrumCounts:
+              boundedToolCalls > 0
+                ? {
+                    feature: s.spectrum.feature,
+                    debug: s.spectrum.debug,
+                    testVerify: s.spectrum.testVerify,
+                    refactor: s.spectrum.refactor,
+                    designReview: s.spectrum.designReview,
+                    unclassified: s.spectrum.unclassified,
+                  }
+                : { feature: 0, debug: 0, testVerify: 0, refactor: 0, designReview: 0, unclassified: 0 },
           }
         : {
             available: false,
@@ -163,26 +171,38 @@ export function buildSubmissionFromSignals(
               unclassified: 0,
             },
           },
-      harness: {
-        instructionFiles: s.harness.instructionFiles,
-        instructionTypes: [...new Set(s.harness.instructionTypes)],
-        customSkills: s.harness.customSkills,
-        mcpCategories: [...new Set(s.harness.mcpCategories)],
-        mcpRegistrations: s.harness.mcpRegistrations,
-        hooks: s.harness.hooks,
-        plugins: s.harness.plugins,
+      harness:
+        detected && hasHarness
+          ? {
+              instructionFiles: s.harness.instructionFiles,
+              instructionTypes: [...new Set(s.harness.instructionTypes)],
+              customSkills: s.harness.customSkills,
+              mcpCategories: [...new Set(s.harness.mcpCategories)],
+              mcpRegistrations: s.harness.mcpRegistrations,
+              hooks: s.harness.hooks,
+              plugins: s.harness.plugins,
+            }
+          : {
+              instructionFiles: 0,
+              instructionTypes: [],
+              customSkills: 0,
+              mcpCategories: [],
+              mcpRegistrations: 0,
+              hooks: 0,
+              plugins: 0,
+            },
+      coverage: {
+        truncated: s.coverage.truncated,
+        skippedUnreadable: s.coverage.skippedUnreadable,
+        skippedSymlinks: s.coverage.skippedSymlinks,
+        skippedOversizedLines: s.coverage.skippedOversizedLines,
+        skippedArchives: s.coverage.skippedArchives,
+        undatedRecords: s.coverage.undatedRecords,
       },
-      ...(s.coverage.skippedArchives > 0 ? { skippedArchives: s.coverage.skippedArchives } : {}),
     };
   });
 
-  const scanCoverage: ScanCoverage = opts.scanCoverage ?? {
-    truncated,
-    skippedUnreadable,
-    skippedSymlinks,
-    skippedOversizedLines,
-    skippedArchives,
-    undatedRecords,
+  const workspaceScope: WorkspaceScope = opts.workspaceScope ?? {
     projectDirsScanned: 0,
     projectDirsCapped: false,
   };
@@ -203,7 +223,7 @@ export function buildSubmissionFromSignals(
       costAndTokensHidden: !opts.showCost,
       mcpNamesAnonymized: true,
     },
-    scanCoverage,
+    workspaceScope,
     tools,
     ...(opts.gitCrossCheck ? { gitCrossCheck: opts.gitCrossCheck } : {}),
   };
@@ -214,5 +234,5 @@ export function computePortfolio(
   opts: ComputePortfolioOptions
 ): PayloadV2 {
   const submission = buildSubmissionFromSignals(signals, opts);
-  return reduceSubmissionV2(submission, { excludeTools: opts.excludeTools });
+  return reduceSubmissionV2(submission);
 }

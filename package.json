@@ -21,12 +21,13 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "gen:golden": "node scripts/gen-golden.mjs",
     "dev": "node scripts/build.mjs"
   },
   "dependencies": {

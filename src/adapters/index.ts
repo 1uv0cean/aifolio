@@ -96,13 +96,23 @@ function discoverLocalProjectDirs(
   if (claudeJson?.projects && typeof claudeJson.projects === "object") {
     for (const key of Object.keys(claudeJson.projects as Record<string, unknown>)) {
       addIfDir(key);
+      if (dirs.length >= MAX_PROJECT_DIRS) {
+        capped = true;
+        break;
+      }
     }
   }
 
-  const geminiProjects = readJsonSafe<Record<string, unknown>>(path.join(homeDir, ".gemini", "projects.json"));
-  if (geminiProjects?.projects && typeof geminiProjects.projects === "object") {
-    for (const key of Object.keys(geminiProjects.projects as Record<string, unknown>)) {
-      addIfDir(key);
+  if (dirs.length < MAX_PROJECT_DIRS) {
+    const geminiProjects = readJsonSafe<Record<string, unknown>>(path.join(homeDir, ".gemini", "projects.json"));
+    if (geminiProjects?.projects && typeof geminiProjects.projects === "object") {
+      for (const key of Object.keys(geminiProjects.projects as Record<string, unknown>)) {
+        addIfDir(key);
+        if (dirs.length >= MAX_PROJECT_DIRS) {
+          capped = true;
+          break;
+        }
+      }
     }
   }
 
