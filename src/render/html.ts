@@ -59,8 +59,14 @@ export function renderPortfolioHtml(payload: PayloadV2, opts: RenderHtmlOptions 
   .shell{max-width:1120px;margin:0 auto;padding:20px 16px 40px}
   .topbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px}
   .brand{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
-  .logo{display:inline-flex;align-items:center;gap:8px;font-family:var(--mono);font-weight:700;font-size:17px}
-  .dot{width:10px;height:10px;border-radius:3px;background:var(--accent)}
+  .logo{display:inline-flex;align-items:center;gap:8px;font-family:var(--font-mono,var(--mono));font-weight:700;font-size:17px}
+  .str-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:10px}
+  @media (max-width:860px){.str-grid{grid-template-columns:minmax(0,1fr)}}
+  .str-tile{padding:12px;border-radius:10px;background:var(--card-2);border:1px solid var(--border);display:flex;flex-direction:column;gap:5px}
+  .str-rank{font-family:var(--mono);font-size:10.5px;font-weight:700;color:var(--accent);text-transform:uppercase}
+  .str-title{font-size:13.5px;font-weight:700;margin:0}
+  .str-desc{font-size:12.5px;color:var(--muted);margin:0}
+  .str-proof{font-family:var(--mono);font-size:11px;color:var(--accent-2);margin-top:auto}
   .pill{font-family:var(--mono);font-size:12px;padding:4px 10px;border-radius:999px;border:1px solid var(--border-strong);background:var(--card-2);color:var(--muted)}
   .pill-warn{color:var(--warn);border-color:var(--warn)}
   .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -232,9 +238,36 @@ export function renderPortfolioHtml(payload: PayloadV2, opts: RenderHtmlOptions 
       '<div class="hm-cell" data-level="' + b.level + '" data-observed="' + b.observed + '" title="' + esc(b.date + (b.observed ? ": " + b.sessions + " sessions" : ": unobserved")) + '"></div>'
     ).join("");
 
+    const LOGO_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true"><defs><linearGradient id="afg" x1="6" y1="6" x2="26" y2="26" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#6ee7b7"/><stop offset="100%" stop-color="#60a5fa"/></linearGradient></defs><rect x="1" y="1" width="30" height="30" rx="8" fill="#13161d" stroke="#283040" stroke-width="1.5"/><path d="M16 7.5L8.2 22.8H11.6L16 14.1L20.4 22.8H23.8L16 7.5Z" fill="url(#afg)"/><path d="M10.8 20.6L17.4 17.6L13.3 15.1" fill="none" stroke="#13161d" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.8 20.6L17.4 17.6L13.3 15.1" fill="none" stroke="url(#afg)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+    const buildStrengths = () => {
+      const h = data.harness, ag = data.axes.agentic.evidence, ef = data.efficiency, sp = data.spectrum, ac = data.activity;
+      const items = [];
+      const totalH = h.instructionFiles + h.customSkills + h.mcpRegistrations + h.hooks;
+      if (totalH > 0 || typeof data.axes.harness.score === "number") {
+        items.push({ w: data.axes.harness.score ?? Math.min(75, totalH * 6), b: lang==="ko"?"하네스":"Harness", t: lang==="ko"?"재현 가능한 AI 작업 환경 설계":"Repeatable AI Environment Setup", d: lang==="ko"?"규칙·스킬·MCP·Hook으로 일관된 AI 협업 환경을 유지합니다.":"Encodes project rules, skills, MCP tools, and hooks.", p: (lang==="ko"?"지침 ":"") + h.instructionFiles + (lang==="ko"?" · 스킬 ":" instructions · ") + h.customSkills + " skills · " + h.mcpRegistrations + " MCP" });
+      }
+      if (ag.observedTasks > 0 || typeof data.axes.agentic.score === "number") {
+        const pp = ef.verifyPassedRatio !== null ? Math.round(ef.verifyPassedRatio * 100) : null;
+        items.push({ w: data.axes.agentic.score ?? Math.min(72, (pp ?? 40) * 0.8), b: lang==="ko"?"에이전트·검증":"Agentic", t: lang==="ko"?"수정 후 끝까지 검증하는 실행 습관":"Verification-Backed Execution", d: lang==="ko"?"계획·서브에이전트 분업과 수정 후 검증 루프로 품질을 챙깁니다.":"Pairs planning and delegation with post-edit checks.", p: "Plan " + (ag.planModePct ?? "N/A") + "% · Pass " + (pp !== null ? pp + "%" : "N/A") });
+      }
+      if (ef.cacheHitRatio !== null || typeof data.axes.efficiency.score === "number") {
+        const cp = ef.cacheHitRatio !== null ? Math.round(ef.cacheHitRatio * 100) : null;
+        items.push({ w: data.axes.efficiency.score ?? Math.min(70, cp ?? 40), b: lang==="ko"?"효율":"Efficiency", t: lang==="ko"?"컨텍스트 캐시 재사용 최적화":"High-Efficiency Context Reuse", d: lang==="ko"?"높은 캐시 적중률로 속도와 비용을 함께 관리합니다.":"Sustains prompt-cache reuse across token-bearing turns.", p: (cp !== null ? cp + "%" : "N/A") + " cache · " + data.axes.efficiency.evidence.tokenTurns + " turns" });
+      }
+      if (data.axes.spectrum.evidence.activeAreas >= 3 || typeof data.axes.spectrum.score === "number") {
+        items.push({ w: data.axes.spectrum.score ?? Math.min(68, data.axes.spectrum.evidence.activeAreas * 13), b: lang==="ko"?"전 주기":"Full-Cycle", t: lang==="ko"?"개발 전 주기 AI 활용 폭":"Full-Lifecycle Workflow Breadth", d: lang==="ko"?"구현·디버깅·테스트·리팩터링·설계 리뷰 전반에 활용합니다.":"Applies AI across build, debug, test, refactor, and review.", p: data.axes.spectrum.evidence.activeAreas + "/5 areas" });
+      }
+      if (ac.activeDays > 0 || typeof data.axes.consistency.score === "number") {
+        items.push({ w: data.axes.consistency.score ?? Math.min(66, ac.activeDays * 2), b: lang==="ko"?"리듬":"Cadence", t: lang==="ko"?"꾸준한 AI 협업 실행 리듬":"Consistent AI Pairing Cadence", d: lang==="ko"?"장기 기간 동안 안정적인 활동일과 스트릭을 유지합니다.":"Sustains regular sessions and multi-day streaks.", p: ac.activeDays + " active days · " + ac.longestStreak + "d max streak" });
+      }
+      return items.sort((a, b) => b.w - a.w).slice(0, 3);
+    };
+    const strHtml = buildStrengths().map((it, i) => '<div class="str-tile"><div class="str-rank">#' + (i+1) + ' · ' + esc(it.b) + '</div><h3 class="str-title">' + esc(it.t) + '</h3><p class="str-desc">' + esc(it.d) + '</p><div class="str-proof">' + esc(it.p) + '</div></div>').join("");
+
     document.getElementById("app").innerHTML =
       '<header class="topbar">' +
-        '<div class="brand"><span class="logo"><span class="dot"></span>aifolio</span>' +
+        '<div class="brand"><span class="logo">' + LOGO_SVG + 'aifolio</span>' +
         '<span class="pill pill-warn">' + esc(provText) + '</span>' +
         '<span class="meta">v' + esc(data.methodologyVersion) + ' · ' + esc(data.windowStart) + ' → ' + esc(data.windowEnd) + '</span></div>' +
         '<div class="controls">' +
@@ -249,6 +282,10 @@ export function renderPortfolioHtml(payload: PayloadV2, opts: RenderHtmlOptions 
         '<p class="meta" style="margin:0;">' + (lang==="ko"
           ? "이 리포트는 로컬 로그에서 스스로 집계한 참고 지표입니다. 외부 기관 인증이나 채용 평가 점수가 아니며, 프롬프트·코드·레포명은 포함되지 않습니다."
           : "Self-reported local workflow summary. Not independently attested or validated for hiring. 0 prompts, 0 code snippets, 0 repo names.") + '</p>' +
+      '</section>' +
+      '<section class="card" style="margin-bottom:12px;">' +
+        '<div class="card-head"><h2 class="card-title">' + (data.eligibility.compositeEligible ? (lang==="ko"?"핵심 강점 · 뭘 잘하는지":"What This Developer Excels At") : (lang==="ko"?"관측된 강점 하이라이트":"Observed Highlights")) + '</h2><span class="meta">' + (lang==="ko"?"직접 로그 근거 기반":"Direct local evidence") + '</span></div>' +
+        (strHtml ? '<div class="str-grid">' + strHtml + '</div>' : '<p class="meta">' + (lang==="ko"?"직접 관측 데이터가 부족합니다.":"Not enough direct telemetry yet.") + '</p>') +
       '</section>' +
       '<section class="grid grid-2">' +
         '<div class="card"><div class="card-head"><h2 class="card-title">' + (lang==="ko"?"근거 기반 5축 분석":"Evidence-First Breakdown") + '</h2><span class="meta">' + data.directSessions + ' direct / ' + data.totalSessions + ' total</span></div><div class="axis-list">' + axesHtml + '</div></div>' +

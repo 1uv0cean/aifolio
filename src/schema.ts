@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const CLI_VERSION = "0.1.0";
+export const CLI_VERSION = "0.1.1";
 export const SCHEMA_VERSION = 2 as const;
 export const METHODOLOGY_VERSION = "2.1.0" as const;
 

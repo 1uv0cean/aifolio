@@ -1,10 +1,13 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  authenticateViaBrowser,
   authenticateViaDeviceFlow,
+  isBrowserEnvironment,
   loadCredentials,
   normalizeEndpoint,
   publishPortfolio,
@@ -158,5 +161,51 @@ describe("publish security & consent controls (P1-12)", () => {
     expect(res.version).toBe(2);
     expect(res.superseded).toBe(true);
     expect(res.currentVersion).toBe(3);
+  });
+
+  it("supports one-click browser OAuth loopback PKCE exchange and rejects bad state", async () => {
+    const home = mkHome();
+    let sentChallenge = "";
+    let sentState = "";
+    let sentVerifier = "";
+    const creds = await authenticateViaBrowser({
+      endpoint: "https://hyerok.com",
+      homeDir: home,
+      timeoutMs: 5000,
+      openImpl: async (authUrl) => {
+        const u = new URL(authUrl);
+        const port = u.searchParams.get("port");
+        sentChallenge = u.searchParams.get("code_challenge") || "";
+        sentState = u.searchParams.get("state") || "";
+        const badResp = await fetch(`http://127.0.0.1:${port}/callback?code=afc_good&state=wrong_state`);
+        expect(badResp.status).toBe(400);
+        const okResp = await fetch(`http://127.0.0.1:${port}/callback?code=afc_good&state=${encodeURIComponent(sentState)}`);
+        expect(okResp.status).toBe(200);
+        expect(await okResp.text()).toContain("Connected to aifolio");
+      },
+      fetchImpl: (async (_url: string | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || "{}"));
+        sentVerifier = body.code_verifier;
+        expect(body.code).toBe("afc_good");
+        expect(body.state).toBe(sentState);
+        const derived = createHash("sha256").update(sentVerifier, "ascii").digest("base64url");
+        expect(derived).toBe(sentChallenge);
+        return new Response(
+          JSON.stringify({ status: "approved", token: "af_browser_tok_123", user: { handle: "browser-dev" } }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }) as typeof fetch,
+    });
+    expect(creds.handle).toBe("browser-dev");
+    expect(creds.token).toBe("af_browser_tok_123");
+    expect(loadCredentials("https://hyerok.com", home)?.handle).toBe("browser-dev");
+  });
+
+  it("detects headless/SSH/CI environments for Device Flow fallback", () => {
+    expect(isBrowserEnvironment({ CI: "true" }, "win32")).toBe(false);
+    expect(isBrowserEnvironment({ SSH_CLIENT: "1.2.3.4 22 22" }, "darwin")).toBe(false);
+    expect(isBrowserEnvironment({}, "linux")).toBe(false);
+    expect(isBrowserEnvironment({ DISPLAY: ":0" }, "linux")).toBe(true);
+    expect(isBrowserEnvironment({}, "win32")).toBe(true);
   });
 });

@@ -16,6 +16,8 @@ describe("rendering & honest provenance wording (P0-1, P2-3, P2-4)", () => {
     expect(html).toContain('<dialog id="jsonDialog"');
     expect(html).toContain('aria-pressed=');
     expect(html).toContain('id="aifolio-data" type="application/json"');
+    expect(html).toContain("What This Developer Excels At");
+    expect(html).toContain("afg");
     expect(html).not.toContain("* 1.5");
 
     expect(badge).toContain("demo");

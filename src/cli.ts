@@ -4,8 +4,10 @@ import readline from "node:readline/promises";
 import { buildDefaultScanOptions, runAllAdapters, windowToStartMs } from "./adapters/index.js";
 import { collectGitCrossCheck } from "./git-signal.js";
 import {
+  authenticateViaBrowser,
   authenticateViaDeviceFlow,
   DEFAULT_ENDPOINT,
+  isBrowserEnvironment,
   loadCredentials,
   normalizeEndpoint,
   publishPortfolio,
@@ -31,6 +33,7 @@ import { formatTerminalSummary } from "./terminal.js";
 interface CliArgs {
   local: boolean;
   publish: boolean;
+  device: boolean;
   logout: boolean;
   clearCache: boolean;
   noCache: boolean;
@@ -51,6 +54,7 @@ function parseArgs(argv: string[]): CliArgs {
   const args: CliArgs = {
     local: false,
     publish: false,
+    device: false,
     logout: false,
     clearCache: false,
     noCache: false,
@@ -71,6 +75,7 @@ function parseArgs(argv: string[]): CliArgs {
     const a = argv[i];
     if (a === "--local") args.local = true;
     else if (a === "--publish") args.publish = true;
+    else if (a === "--device") args.device = true;
     else if (a === "--logout") args.logout = true;
     else if (a === "--clear-cache") args.clearCache = true;
     else if (a === "--no-cache") args.noCache = true;
@@ -112,7 +117,8 @@ Usage:
   aifolio [options]
 
 Options:
-  --publish              Sign in via GitHub Device Flow and publish aggregates to server
+  --publish              Sign in via GitHub (one-click browser, auto fallback to Device Flow) and publish
+  --device               Use GitHub 8-digit Device Flow instead of one-click browser sign-in
   --endpoint <url>       Override publish server HTTPS origin (default: ${DEFAULT_ENDPOINT})
   --yes, -y              Explicitly confirm publish consent (required for non-interactive --publish)
   --exclude-tool <id>    Exclude a tool locally BEFORE aggregation/upload (repeatable)
@@ -194,13 +200,29 @@ async function runPublish(
   }
 
   let creds = loadCredentials(args.endpoint);
+  if (!creds && !args.device && isBrowserEnvironment()) {
+    try {
+      creds = await authenticateViaBrowser({
+        endpoint: args.endpoint,
+        onPrompt: ({ authUrl }) => {
+          process.stdout.write(`\n  Opening GitHub sign-in in your browser (one click — no code needed)...\n`);
+          process.stdout.write(`    If it did not open, visit: ${authUrl}\n`);
+          process.stdout.write(`  Waiting for browser approval...\n`);
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stdout.write(`\n  Browser sign-in unavailable (${msg}). Falling back to Device Flow.\n`);
+    }
+  }
   if (!creds) {
     creds = await authenticateViaDeviceFlow({
       endpoint: args.endpoint,
       onPrompt: ({ verificationUri, userCode }) => {
-        process.stdout.write(`\n  Sign in with GitHub:\n`);
-        process.stdout.write(`    Open : ${verificationUri}\n`);
-        process.stdout.write(`    Code : ${userCode}\n\n`);
+        process.stdout.write(`\n  Sign in with GitHub (Device Flow):\n`);
+        process.stdout.write(`    1) Open : ${verificationUri}\n`);
+        process.stdout.write(`    2) Code : ${userCode}\n`);
+        process.stdout.write(`    3) Click "Authorize aifolio"\n\n`);
         process.stdout.write(`  Waiting for approval...\n`);
       },
     });

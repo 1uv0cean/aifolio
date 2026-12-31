@@ -1,6 +1,6 @@
 {
   "name": "aifolio",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Generate a privacy-safe, self-reported AI coding workflow portfolio from local tool logs in one command.",
   "license": "MIT",
   "type": "module",

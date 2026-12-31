@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="aifolio logo">
+  <defs>
+    <linearGradient id="afGrad" x1="6" y1="6" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="30" height="30" rx="8" fill="#13161d" stroke="#283040" stroke-width="1.5"/>
+  <path d="M16 7.5L8.2 22.8H11.6L16 14.1L20.4 22.8H23.8L16 7.5Z" fill="url(#afGrad)"/>
+  <path d="M10.8 20.6L17.4 17.6L13.3 15.1" fill="none" stroke="#13161d" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M10.8 20.6L17.4 17.6L13.3 15.1" fill="none" stroke="url(#afGrad)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M16.1 20.4L19.4 22.4" fill="none" stroke="#13161d" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M16.9 20.1L21.1 22.6" fill="none" stroke="url(#afGrad)" stroke-width="2.1" stroke-linecap="round"/>
+</svg>

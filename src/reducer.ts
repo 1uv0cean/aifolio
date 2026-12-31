@@ -1,6 +1,5 @@
 import { assertPrivacyClean, bucketTokenVolume, canonicalStringify, computeContentDigest } from "./privacy.js";
 import {
-  CLI_VERSION,
   METHODOLOGY_VERSION,
   MIN_AXIS_SAMPLES,
   MIN_DIRECT_DAYS_FOR_SCORE,
@@ -706,7 +705,7 @@ export function buildSyntheticDemoSubmission(): SubmissionV2 {
   return {
     schemaVersion: 2,
     methodologyVersion: METHODOLOGY_VERSION,
-    cliVersion: CLI_VERSION,
+    cliVersion: "0.1.0",
     provenance: "synthetic_demo",
     window: "180d",
     windowStart,

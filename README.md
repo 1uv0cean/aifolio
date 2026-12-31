@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://hyerok.com/aifolio/logo.png" alt="aifolio logo" width="88" height="88" />
+</p>
+
 # aifolio
 
 Generate a **privacy-safe, self-reported AI coding workflow portfolio** from local coding-tool logs in one command.
@@ -10,8 +14,11 @@ Generate a **privacy-safe, self-reported AI coding workflow portfolio** from loc
 # Local offline summary (zero network calls)
 npx aifolio --local
 
-# Publish self-reported aggregates to hyerok.com/aifolio (interactive consent)
+# Publish self-reported aggregates to hyerok.com/aifolio (one-click browser GitHub login; auto fallback to Device Flow)
 npx aifolio --publish
+
+# Force 8-digit GitHub Device Flow (for SSH/headless environments)
+npx aifolio --device --publish
 
 # Non-interactive CI/script publish (explicit consent required)
 npx aifolio --publish --yes
@@ -50,7 +57,8 @@ npx aifolio --exclude-tool cursor --publish
 ## Options
 
 ```text
---publish              Sign in via GitHub Device Flow and upload aggregates
+--publish              Sign in via GitHub (one-click browser, auto fallback to Device Flow) and upload aggregates
+--device               Force 8-digit GitHub Device Flow instead of one-click browser sign-in
 --endpoint <url>       Override HTTPS publish origin (default: https://hyerok.com)
 --yes, -y              Explicitly confirm publish consent (required for non-interactive --publish)
 --exclude-tool <id>    Exclude a tool locally before aggregation/upload (repeatable)
